@@ -62,5 +62,7 @@ def days_between_dates(start_date: str, end_date: str) -> str:
 )
 def calculate_expression(expression: str) -> str:
     """Calculate a math expression such as '23 * 24'."""
+    print("Before calculate_expression --> expression:--> ", expression)
     expression = expression.replace("×", "*").replace("÷", "/")
+    print("After calculate_expression --> expression:--> ", expression)
     return calculate_safely(expression)

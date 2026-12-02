@@ -50,6 +50,7 @@ class ToolUsingAgent:
             'Sure! {"tool": "generate_otp", "arguments": {}}'
         Cut out the part from the first "{" to the last "}" and parse it.
         Returns None if there is no valid JSON.
+        for example:  llm_reply = '{"tool": "calculate_expression", "arguments": {"expression": "345 * 876"}}'
         """
         try:
             json_start = llm_reply.index("{")

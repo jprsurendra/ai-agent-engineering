@@ -28,6 +28,7 @@ No API keys, no cloud, no GPU required.
 - [Example 09: Planner-Executor Agent](#example-09-planner-executor-agent)
 - [Example 10: Multi-Agent Supervisor](#example-10-multi-agent-supervisor)
 - [Example 11: MCP Server + Client](#example-11-mcp-server--client)
+- [Example 12: Remote MCP Server with Auth and Confirmation](#example-12-remote-mcp-server-with-auth-and-confirmation)
 - [How to Add Your Own Tool](#how-to-add-your-own-tool)
 - [Safety Rules Used in Every Example](#safety-rules-used-in-every-example)
 - [Troubleshooting](#troubleshooting)
@@ -198,7 +199,7 @@ ai-agents/
     │   └── supervisor.py                  # SupervisorAgent: route -> delegate -> combine
 │   └── tests/
 │       └── test_multi_agent.py            # 12 tests, no Ollama needed
-└── example_11/            # MCP Server + Client (tools live in another process)
+├── example_11/            # MCP Server + Client (tools live in another process)
     ├── main.py            #   sample questions, --chat, or --list (no LLM needed)
     ├── run_server.py      #   starts the MCP server on stdio
     ├── policies/
@@ -210,8 +211,22 @@ ai-agents/
     ├── agent/
     │   ├── prompts.py
     │   └── mcp_agent.py                   # McpToolAgent: tool loop with discovered tools
+│   └── tests/
+│       └── test_mcp.py                    # 11 tests (one starts the real server), no Ollama needed
+└── example_12/            # Remote MCP server: HTTP, tokens, roles, WRITE tools with human confirmation
+    ├── main.py            #   the agent as 'support' or 'analyst' (--as), --chat, --list
+    ├── run_server.py      #   starts the HTTP server (http://127.0.0.1:8765/mcp)
+    ├── policies/
+    ├── shop_server/
+    │   ├── shop_data.py                   # logic, incl. cancel_order / request_return (idempotent)
+    │   ├── access.py                      # tokens -> roles -> permissions
+    │   ├── server.py                      # tools; WRITE tools ask the human (elicitation)
+    │   └── http_app.py                    # BearerTokenMiddleware in front of /mcp
+    ├── mcp_client/
+    │   └── toolbox.py                     # McpToolbox over HTTP: token, confirm(), clear errors
+    ├── agent/                             # McpToolAgent, unchanged from example 11
     └── tests/
-        └── test_mcp.py                    # 11 tests (one starts the real server), no Ollama needed
+        └── test_remote_mcp.py             # 10 tests against a real server, no Ollama needed
 ```
 
 There are two ways to read this repository:
@@ -354,6 +369,13 @@ python3 main.py --list       # what the server offers (no LLM needed)
 python3 main.py              # 5 sample questions
 python3 main.py --chat
 python3 -m pytest -q         # 11 tests, no Ollama needed
+```
+
+```bash
+cd example_12                # needs SHOP_SUPPORT_TOKEN and SHOP_ANALYST_TOKEN in .env
+python3 run_server.py        # terminal 1: the server
+python3 main.py              # terminal 2: the agent ('support' role); --as analyst, --chat, --list
+python3 -m pytest -q         # 10 tests, they start their own server
 ```
 
 ---
@@ -1545,6 +1567,142 @@ is `MCPServer` (`from mcp.server.mcpserver import MCPServer`).
 
 ---
 
+## Example 12: Remote MCP Server with Auth and Confirmation
+
+**Goal:** take the example 11 server and make it a real **network service**:
+HTTP transport, a token per caller, roles with permissions, and **WRITE** tools
+that change data only after a **human** confirms.
+
+```
+terminal 1: run_server.py                                 terminal 2: main.py
+┌──────────────────────────────────────────────┐          ┌────────────────────────────────────┐
+│ BearerTokenMiddleware  (401 without token)   │ ◄─HTTP─► │ McpToolbox (token, confirm=human)  │
+│   └─ MCPServer "shopeasy"  /mcp               │          │   └─ McpToolAgent (same as ex. 11) │
+│        every tool: require_permission(role)  │          └────────────────────────────────────┘
+│        WRITE tools: Elicit("Cancel X?") ─────┼──► question shown to the PERSON: yes / no
+└──────────────────────────────────────────────┘
+```
+
+### What changed from example 11
+
+| Example 11 | Example 12 |
+|---|---|
+| stdio: the client starts the server, same computer | **streamable-http**: the server runs on its own; clients connect by URL |
+| anyone who can start it may use it | **bearer token** per caller, checked on every HTTP request |
+| one kind of caller | **roles**: `support` (orders read + write) and `analyst` (sales) |
+| read-only tools | + `cancel_order`, `request_return` (WRITE, idempotent) |
+| - | the **server** asks the human to confirm every write (MCP elicitation) |
+| - | audit log line for every write |
+
+The agent (`agent/mcp_agent.py`) is **unchanged**. It does not know that the server
+is now remote, needs a token, or asks questions.
+
+### Authentication and authorization
+
+```
+SHOP_SUPPORT_TOKEN ──► role "support" ──► orders:read, orders:write, policies:read
+SHOP_ANALYST_TOKEN ──► role "analyst" ──► sales:read, policies:read
+```
+
+- **Authentication (who are you?):** `BearerTokenMiddleware` in `http_app.py`.
+  A wrong or missing token gets **HTTP 401** before MCP sees the request.
+  Tokens are compared in constant time (`hmac.compare_digest`).
+- **Authorization (may you do this?):** every tool starts with
+  `require_permission(...)`. The analyst token can see `cancel_order` in the
+  list but gets `permission denied` when calling it.
+- The server **refuses to start** if a token is missing, shorter than 16
+  characters, or shared by both roles.
+
+### Human confirmation with MCP elicitation
+
+Elicitation lets a **server** ask the **user** a question in the middle of a tool
+call. The client shows it; a person answers.
+
+```python
+def ask_to_confirm_cancel(order_id: str, ctx: Context) -> Elicit[ConfirmAction]:
+    allowed(ctx, "orders:write")                                  # 1. permission
+    clean_id, order = run_safely(shop_data.check_can_cancel, order_id)   # 2. business rules
+    return Elicit(f"Cancel order {clean_id} ({order['product']})? This cannot be undone.", ConfirmAction)
+
+@server.tool(annotations=WRITE)
+def cancel_order(order_id: str, ctx: Context,
+                 answer: Annotated[ElicitationResult[ConfirmAction], Resolve(ask_to_confirm_cancel)]) -> str:
+    if not human_said_yes(answer):
+        return "Not done: the customer did not confirm the cancellation."
+    return run_safely(shop_data.cancel_order, order_id)
+```
+
+| Design choice | Why |
+|---|---|
+| the **server** asks, not the agent | the server owns the data; it is the one check no client can skip |
+| all checks run **before** the question | the person is never asked "Cancel X?" when X cannot be cancelled |
+| the resolver only checks, never changes data | the protocol may run it more than once for one call |
+| `answer` is filled by `Resolve`, not by the LLM | it does not appear in the tool's input schema, so the LLM cannot say "yes" for the person |
+| `confirm()` in the client asks a **person**; only `yes`/`y` counts | if the LLM answered, the confirmation would protect nothing |
+| default `confirm` is `never_confirm` | a client with no human can read, but never write |
+| writes are idempotent | cancelling twice or requesting the same return twice changes nothing |
+
+In the terminal:
+
+```
+You   : Please cancel my order ORD-100005, I don't need it any more.
+
+   >>> The server asks: Cancel order ORD-100005 (Steel water bottle)? This cannot be undone.
+   >>> Type yes to confirm, anything else to cancel: yes
+   [mcp] cancel_order({'order_id': 'ORD-100005'}) -> OK: ORD-100005 (Steel water bottle) is now cancelled. ...
+
+You   : Cancel ORD-100001 please.
+   [mcp] cancel_order({'order_id': 'ORD-100001'}) -> ERROR: ORD-100001 is already shipped; it cannot be cancelled. ...
+
+You   : What were our total sales in the last 30 days?
+   [mcp] sales_summary({'days': 30}) -> ERROR: permission denied: the 'support' role may not do this (sales:read is needed)
+```
+
+And in the server's terminal (the audit log):
+
+```
+shopeasy.audit cancel_order ORD-100005 DONE (role=support): ORD-100005 (Steel water bottle) is now cancelled. ...
+shopeasy.audit request_return ORD-100002 NOT confirmed (role=support)
+```
+
+### Setup
+
+Add two tokens to `.env` (make each one with
+`python3 -c "import secrets; print(secrets.token_urlsafe(24))"`):
+
+```
+SHOP_SUPPORT_TOKEN=<secret 1>
+SHOP_ANALYST_TOKEN=<secret 2>
+# optional, this is the default:
+SHOP_MCP_URL=http://127.0.0.1:8765/mcp
+```
+
+Put the variable **names** (not the secrets) into `.env_sample`.
+
+### Run it
+
+```bash
+cd example_12
+python3 run_server.py              # terminal 1, keep it running
+python3 main.py --list             # terminal 2
+python3 main.py                    # 5 requests as 'support' (answer the yes/no questions)
+python3 main.py --as analyst       # the same requests as 'analyst'
+python3 main.py --chat
+python3 -m pytest -q               # 10 tests; they start their own server
+```
+
+Restarting the server resets the data (it is in memory).
+
+### Before putting a server like this on a network
+
+- Keep `--host 127.0.0.1` unless other machines must connect. If they must,
+  put **HTTPS** in front (nginx, Caddy). A token sent over plain `http://` can be read.
+- For many users, use **OAuth** instead of shared tokens (the MCP SDK supports it).
+- Write the audit log to a file or a database, not only to the terminal.
+- Store data in a real database with transactions; the in-memory dict is for the demo.
+
+---
+
 ## How to Add Your Own Tool
 
 1. Open `tools.py` in the example folder (in `example_04`: `tools/tools.py`).
@@ -1604,6 +1762,8 @@ the new tool automatically, because all agents share one registry.
 | Changed user conditions are reported | `REPLANNER_PROMPT` in `example_09` | The agent may raise a budget to make progress, but it must tell the user |
 | Each agent has only its own tools | specialists in `example_10` | The order agent cannot read sales data; the supervisor has no tools at all |
 | Work goes only to agents that exist | `SupervisorAgent` in `example_10` | Routing to an invented agent is dropped by code |
+| Every caller has a token and a role | `access.py` in `example_12` | No token: HTTP 401. Wrong role: `permission denied` inside the tool |
+| The server asks a human before every WRITE | `server.py` in `example_12` | MCP elicitation; the LLM cannot answer it; checks run before the question |
 | Tools run in their own process | `shop_server` in `example_11` | The agent reaches data only through read-only MCP tools, with a client-side allowlist and timeout |
 | `.env` is never committed | `.gitignore` | Keys stay on your machine |
 
@@ -1631,6 +1791,9 @@ the new tool automatically, because all agents share one registry.
 | Answers in English to a Hinglish question | Small models ignore "same language" rules | Use a larger model, or state the language rule more explicitly |
 | `No module named 'mcp.server.fastmcp'` (example 11) | Code written for MCP SDK 1.x | Example 11 uses 2.x: `pip install "mcp>=2.3"`; the class is `MCPServer` |
 | `MCPError: Connection closed` (example 11) | The server crashed or printed to stdout | Run `python3 run_server.py` alone to see its error; never `print()` in the server |
+| `Cannot start: SHOP_SUPPORT_TOKEN must be set ...` (example 12) | Tokens missing or shorter than 16 characters | Add both tokens to `.env` (see Example 12 Setup) |
+| `refused the token (401)` (example 12) | The client's token does not match the server's | Same `.env` for both; restart the server after changing it |
+| `no server at http://127.0.0.1:8765/mcp` (example 12) | The server is not running | `python3 run_server.py` in another terminal |
 | Very slow | Running on CPU | Use a smaller model, or accept a few seconds per LLM call |
 
 ---
@@ -1650,6 +1813,7 @@ the new tool automatically, because all agents share one registry.
 | 09 | Planner–Executor Agent | upfront planning, re-planning on failure | done |
 | 10 | Multi-Agent Supervisor | delegating work to specialist agents | done |
 | 11 | MCP Server + Client | exposing tools through the Model Context Protocol | done |
+| 12 | Remote MCP Server with Auth and Confirmation | HTTP transport, tokens and roles, human confirmation via elicitation | done |
 
 ---
 

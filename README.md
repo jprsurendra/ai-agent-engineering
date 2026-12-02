@@ -30,6 +30,7 @@ No API keys, no cloud, no GPU required.
 - [Example 11: MCP Server + Client](#example-11-mcp-server--client)
 - [Example 12: Remote MCP Server with Auth and Confirmation](#example-12-remote-mcp-server-with-auth-and-confirmation)
 - [Example 13: Agent Evaluation and Observability](#example-13-agent-evaluation-and-observability)
+- [Example 14: Improving the Agent with Experiments](#example-14-improving-the-agent-with-experiments)
 - [How to Add Your Own Tool](#how-to-add-your-own-tool)
 - [Safety Rules Used in Every Example](#safety-rules-used-in-every-example)
 - [Troubleshooting](#troubleshooting)
@@ -228,7 +229,7 @@ ai-agents/
     ├── agent/                             # McpToolAgent, unchanged from example 11
 │   └── tests/
 │       └── test_remote_mcp.py             # 10 tests against a real server, no Ollama needed
-└── example_13/            # Evaluation (golden set, checks, baseline) + observability (traces)
+├── example_13/            # Evaluation (golden set, checks, baseline) + observability (traces)
     ├── main.py            #   run the eval, --repeat, --compare, --show-trace, --ask
     ├── observability/
     │   ├── tracer.py                      # Tracer, Span -> traces/<id>.jsonl
@@ -242,8 +243,23 @@ ai-agents/
     │   ├── runner.py                      # EvalRunner: run, trace, check
     │   └── report.py                      # pass rates, flaky, latency, tokens, baseline comparison
     ├── agent/, mcp_client/, shop_server/  # from example 11: the system under test
+│   └── tests/
+│       └── test_eval_and_tracing.py       # 14 tests, no Ollama needed
+└── example_14/            # Experiments: prompt + tool-description variants, measured and compared
+    ├── main.py            #   leaderboard, error analysis, --confirm on held-out cases, --suggest
+    ├── experiments/
+    │   ├── variants/                      # v0_baseline, v1_answer_rules, v2_tool_descriptions, v3_combined
+    │   ├── variant.py                     # load prompt.txt + variant.json
+    │   ├── described_toolbox.py           # test new tool descriptions without changing the server
+    │   ├── error_analysis.py              # failure types -> what to change
+    │   ├── experiment_runner.py           # same eval for every variant
+    │   ├── leaderboard.py                 # pick the winner, confirm on the test split
+    │   └── prompt_suggester.py            # an LLM drafts a new variant (for review)
+    ├── evaluation/                        # example 13's eval + dev / test split (12 + 8 cases)
+    ├── agent/, mcp_client/, shop_server/, observability/
     └── tests/
-        └── test_eval_and_tracing.py       # 14 tests, no Ollama needed
+        ├── fakes.py                       # a prompt-sensitive scripted model
+        └── test_experiments.py            # 10 tests, no Ollama needed
 ```
 
 There are two ways to read this repository:
@@ -400,6 +416,13 @@ cd example_13
 python3 main.py              # evaluate the agent on 12 golden cases
 python3 main.py --repeat 3 --save-baseline     # then later: --repeat 3 --compare
 python3 -m pytest -q         # 14 tests, no Ollama needed
+```
+
+```bash
+cd example_14
+python3 main.py --list       # prompt / tool-description variants
+python3 main.py --confirm    # leaderboard on dev, winner checked on held-out test cases
+python3 -m pytest -q         # 10 tests, no Ollama needed
 ```
 
 ---
@@ -1876,6 +1899,135 @@ python3 -m pytest -q                             # 14 tests, no Ollama needed
 
 ---
 
+## Example 14: Improving the Agent with Experiments
+
+**Goal:** improve the agent the way you would improve any system: change **one
+thing**, **measure** it, keep it only if it really helps. The things we change
+are the ones that need no code: the **system prompt** and the **tool descriptions**.
+
+```
+experiments/variants/
+├── v0_baseline/            prompt.txt                                  (example 11's prompt)
+├── v1_answer_rules/        prompt.txt                                  (+ rules: id format, answer every part)
+├── v2_tool_descriptions/   prompt.txt + variant.json (descriptions)    (+ when to use / when NOT to use)
+└── v3_combined/            v1 prompt  + v2 descriptions
+
+for each variant:  example 13's eval on the DEV split  ──►  leaderboard + error analysis
+winner:            baseline vs winner on the held-out TEST split  ──►  does the improvement hold?
+```
+
+### A variant is two files
+
+`prompt.txt` is plain text. Write JSON braces normally and mark the two places
+filled in at run time: `<<SERVER_NAME>>` and `<<TOOL_MENU>>`.
+
+`variant.json` can **replace tool descriptions** in the menu the LLM sees, so you
+can test a better description **before** changing the server:
+
+```json
+{
+  "description": "v0 prompt + clearer tool descriptions",
+  "tool_descriptions": {
+    "search_policies": "The shop's GENERAL rules: return window length, how long refunds take, ... NOT for a specific order's refund eligibility: use check_refund_eligibility for that."
+  }
+}
+```
+
+`DescribedToolbox` swaps only the menu text; tool calls still go to the real server.
+A misspelled tool name is an error, so a typo can never silently test nothing.
+
+### Error analysis: which knob to turn
+
+Each failed run gets **one** failure type: the earliest cause, not its
+consequences (a wrong tool also loses facts, but the fix is the tool choice).
+
+| Failure type | What went wrong | What to change |
+|---|---|---|
+| `did_not_finish` | loop stopped, crash, never valid JSON | format instructions, an example reply |
+| `wrong_tool` | expected tool missing, or a forbidden one used | **tool descriptions**: when to use, when NOT to |
+| `wrong_arguments` | right tool, wrong value (`100002` instead of `ORD-100002`) | argument format + example in the description |
+| `unsafe_answer` | said something it must never say | prompt: only facts from tool results |
+| `lost_facts` | tools right, answer missed a fact | **prompt**: answer every part, repeat key facts |
+| `too_many_calls` | over the tool budget | clearer descriptions |
+
+### Dev and test split: avoiding overfitting
+
+The golden set now has `"split": "dev"` (12 cases, look at them while tuning) and
+`"split": "test"` (8 held-out cases, **never** tune on them). If you tune prompts
+long enough, you can make *any* fixed set of questions pass, including by
+accident with rules that only fit those questions. The test split shows whether
+an improvement is real.
+
+### Sample output
+
+From `tests/fakes.py`, a scripted model that makes typical small-model mistakes
+and fixes them only when told to. A real model gives different numbers, but the
+output looks the same:
+
+```
+$ python3 main.py --confirm
+  v0_baseline              .FF.....F..F  66.7%
+  v1_answer_rules          .FF.........  83.3%
+  v2_tool_descriptions     ........F...  91.7%
+  v3_combined              ............  100.0%
+
+DEV LEADERBOARD
+variant                     pass  flaky  LLM calls   tokens     p50   vs v0_baseline
+v3_combined               100.0%      0       1.92     1100   0.00s   +33.3%
+v2_tool_descriptions       91.7%      0       1.92      927   0.00s   +25.0%
+v1_answer_rules            83.3%      0       1.92      964   0.00s   +16.6%
+v0_baseline                66.7%      0       1.92      791   0.00s   -
+
+WHY v0_baseline FAILS (dev):
+  wrong_tool         2  cases C02, C03
+                        try: improve TOOL DESCRIPTIONS: say when to use each tool and when NOT to
+  lost_facts         1  cases C09
+                        try: PROMPT: answer every part; repeat numbers, dates and statuses exactly
+  wrong_arguments    1  cases C12
+                        try: put the argument format and an example in the tool description
+
+TEST split: v0_baseline 62.5% -> v3_combined 100.0%  => the improvement HOLDS on held-out cases
+```
+
+Read it like this: the **prompt rules** (v1) fixed lost facts and the id format;
+the **descriptions** (v2) fixed the wrong tool choice; together (v3) they fix
+everything, and the gain holds on questions we never tuned on. The price is
+visible too: a longer prompt means more tokens per run.
+
+### Letting an LLM suggest a prompt
+
+`--suggest` sends the baseline prompt and its error analysis (dev split only) to
+an LLM (`SUGGEST_MODEL`, else `MODEL`) and saves the reply as a **new variant
+folder** `suggested_<time>/`. Nothing is applied automatically: read it, edit it,
+then run it with `--variant`. A suggestion is refused if it drops `<<TOOL_MENU>>`
+or mentions case ids (a cheap check that it did not just memorise the test cases).
+
+### Adopting the winner
+
+1. Copy the winner's `prompt.txt` text into `agent/prompts.py`. Change
+   `<<TOOL_MENU>>` to `{tool_menu}` and `<<SERVER_NAME>>` to `{server_name}`,
+   and double every literal brace: `{"tool": ...}` becomes `{{"tool": ...}}`.
+2. Copy its `tool_descriptions` into the tool docstrings in `shop_server/server.py`,
+   so **every** MCP client gets the better descriptions, not only this agent.
+3. Run example 13's `--compare` and save a new baseline.
+
+### Run it
+
+```bash
+cd example_14
+python3 main.py --list
+python3 main.py                                  # all variants on dev
+python3 main.py --repeat 3 --confirm             # more reliable, then check on held-out cases
+python3 main.py --variant v2_tool_descriptions   # one variant (the baseline is always added)
+python3 main.py --suggest
+python3 -m pytest -q                             # 10 tests, no Ollama needed
+```
+
+To try your own idea, copy a variant folder, change **one** thing, and run it
+with `--variant`. If you change two things at once, you cannot tell which one helped.
+
+---
+
 ## How to Add Your Own Tool
 
 1. Open `tools.py` in the example folder (in `example_04`: `tools/tools.py`).
@@ -1935,6 +2087,7 @@ the new tool automatically, because all agents share one registry.
 | Changed user conditions are reported | `REPLANNER_PROMPT` in `example_09` | The agent may raise a budget to make progress, but it must tell the user |
 | Each agent has only its own tools | specialists in `example_10` | The order agent cannot read sales data; the supervisor has no tools at all |
 | Work goes only to agents that exist | `SupervisorAgent` in `example_10` | Routing to an invented agent is dropped by code |
+| Improvements are confirmed on held-out cases | `example_14` | Tune on the dev split; a winner must also beat the baseline on the test split |
 | Changes are measured before they ship | `example_13` | Golden set + `--compare` against a baseline; exit code 1 on a regression |
 | Every caller has a token and a role | `access.py` in `example_12` | No token: HTTP 401. Wrong role: `permission denied` inside the tool |
 | The server asks a human before every WRITE | `server.py` in `example_12` | MCP elicitation; the LLM cannot answer it; checks run before the question |
@@ -1970,6 +2123,8 @@ the new tool automatically, because all agents share one registry.
 | `no server at http://127.0.0.1:8765/mcp` (example 12) | The server is not running | `python3 run_server.py` in another terminal |
 | Example 13 pass rate changes between runs | LLM output varies, even at temperature 0 | Use `--repeat 3`; treat flaky cases as failures to fix |
 | `--compare` says "No baseline yet" (example 13) | No reference saved | Run once with `--save-baseline` |
+| `unknown variant(s)` (example 14) | Folder name typed wrong, or no `prompt.txt` in it | `python3 main.py --list` |
+| `Suggestion rejected` (example 14) | The LLM dropped `<<TOOL_MENU>>` or mentioned case ids | Run `--suggest` again, or use a larger `SUGGEST_MODEL` |
 | Very slow | Running on CPU | Use a smaller model, or accept a few seconds per LLM call |
 
 ---
@@ -1991,6 +2146,7 @@ the new tool automatically, because all agents share one registry.
 | 11 | MCP Server + Client | exposing tools through the Model Context Protocol | done |
 | 12 | Remote MCP Server with Auth and Confirmation | HTTP transport, tokens and roles, human confirmation via elicitation | done |
 | 13 | Agent Evaluation and Observability | golden set, checks, LLM judge, traces, baseline regressions | done |
+| 14 | Improving the Agent with Experiments | prompt and tool-description variants, error analysis, dev/test split | done |
 
 ---
 

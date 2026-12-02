@@ -1,0 +1,10 @@
+{
+  "description": "v1 prompt rules + v2 tool descriptions.",
+  "tool_descriptions": {
+    "get_order_status": "Status and delivery date of ONE order. order_id format: ORD- plus 6 digits, e.g. ORD-100001 (if the customer gives only digits, add ORD-). Not for refund questions.",
+    "check_refund_eligibility": "Whether ONE specific order can be returned or refunded NOW, and until which date. Use for 'can I return / get a refund for ORD-...'. order_id format: ORD-100001.",
+    "search_policies": "The shop's GENERAL rules: return window length, how long refunds take, shipping, coins, warranty, GST invoices. NOT for a specific order's refund eligibility: use check_refund_eligibility for that.",
+    "sales_summary": "Shop-wide totals for the last N days (1-365): number of sales, units, revenue. Not for one customer's order.",
+    "top_products": "Best-selling products by units in the last N days (1-365); limit = how many (default 3)."
+  }
+}

@@ -1,0 +1,5 @@
+# one file per run: useful locally, noise in git
+traces/
+reports/
+# suggestions are drafts until you review them (rename the folder to keep one)
+experiments/variants/suggested_*/

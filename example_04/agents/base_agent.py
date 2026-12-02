@@ -25,7 +25,7 @@ class BaseAgent(ABC):
 
     def __init__(self, llm_client: LLMClient, tool_registry: ToolRegistry):
         # The agent receives its helpers instead of creating them itself, so any
-        # BaseLLMClient child works here: the real client, or a fake one in tests.
+        # object with a send_prompt() method works: the real LLMClient, or a fake one in tests.
         self.llm_client = llm_client
         self.tool_registry = tool_registry
 

@@ -1,0 +1,23 @@
+# Virtual environments (any name starting with .venv)
+.venv*/
+venv/
+
+# IDE settings (IntelliJ / PyCharm / VS Code)
+.idea/
+*.iml
+.vscode/
+
+# Secrets: never commit API keys
+.env
+
+# Python cache and build output
+__pycache__/
+*.pyc
+.pytest_cache/
+out/
+dist/
+build/
+*.egg-info/
+
+# OS files
+.DS_Store

@@ -29,6 +29,7 @@ No API keys, no cloud, no GPU required.
 - [Example 10: Multi-Agent Supervisor](#example-10-multi-agent-supervisor)
 - [Example 11: MCP Server + Client](#example-11-mcp-server--client)
 - [Example 12: Remote MCP Server with Auth and Confirmation](#example-12-remote-mcp-server-with-auth-and-confirmation)
+- [Example 13: Agent Evaluation and Observability](#example-13-agent-evaluation-and-observability)
 - [How to Add Your Own Tool](#how-to-add-your-own-tool)
 - [Safety Rules Used in Every Example](#safety-rules-used-in-every-example)
 - [Troubleshooting](#troubleshooting)
@@ -213,7 +214,7 @@ ai-agents/
     │   └── mcp_agent.py                   # McpToolAgent: tool loop with discovered tools
 │   └── tests/
 │       └── test_mcp.py                    # 11 tests (one starts the real server), no Ollama needed
-└── example_12/            # Remote MCP server: HTTP, tokens, roles, WRITE tools with human confirmation
+├── example_12/            # Remote MCP server: HTTP, tokens, roles, WRITE tools with human confirmation
     ├── main.py            #   the agent as 'support' or 'analyst' (--as), --chat, --list
     ├── run_server.py      #   starts the HTTP server (http://127.0.0.1:8765/mcp)
     ├── policies/
@@ -225,8 +226,24 @@ ai-agents/
     ├── mcp_client/
     │   └── toolbox.py                     # McpToolbox over HTTP: token, confirm(), clear errors
     ├── agent/                             # McpToolAgent, unchanged from example 11
+│   └── tests/
+│       └── test_remote_mcp.py             # 10 tests against a real server, no Ollama needed
+└── example_13/            # Evaluation (golden set, checks, baseline) + observability (traces)
+    ├── main.py            #   run the eval, --repeat, --compare, --show-trace, --ask
+    ├── observability/
+    │   ├── tracer.py                      # Tracer, Span -> traces/<id>.jsonl
+    │   ├── traced_wrappers.py             # TracedLLMClient, TracedToolbox (no agent changes)
+    │   └── trace_viewer.py                # prints a trace as a tree
+    ├── evaluation/
+    │   ├── golden_set.jsonl               # 12 cases
+    │   ├── cases.py                       # EvalCase (Pydantic)
+    │   ├── checks.py                      # deterministic checks
+    │   ├── judge.py                       # optional LLM-as-a-judge
+    │   ├── runner.py                      # EvalRunner: run, trace, check
+    │   └── report.py                      # pass rates, flaky, latency, tokens, baseline comparison
+    ├── agent/, mcp_client/, shop_server/  # from example 11: the system under test
     └── tests/
-        └── test_remote_mcp.py             # 10 tests against a real server, no Ollama needed
+        └── test_eval_and_tracing.py       # 14 tests, no Ollama needed
 ```
 
 There are two ways to read this repository:
@@ -376,6 +393,13 @@ cd example_12                # needs SHOP_SUPPORT_TOKEN and SHOP_ANALYST_TOKEN i
 python3 run_server.py        # terminal 1: the server
 python3 main.py              # terminal 2: the agent ('support' role); --as analyst, --chat, --list
 python3 -m pytest -q         # 10 tests, they start their own server
+```
+
+```bash
+cd example_13
+python3 main.py              # evaluate the agent on 12 golden cases
+python3 main.py --repeat 3 --save-baseline     # then later: --repeat 3 --compare
+python3 -m pytest -q         # 14 tests, no Ollama needed
 ```
 
 ---
@@ -1703,6 +1727,155 @@ Restarting the server resets the data (it is in memory).
 
 ---
 
+## Example 13: Agent Evaluation and Observability
+
+**Goal:** stop guessing whether the agent "seems to work". **Measure** it on a
+fixed set of questions, see **every step** of every run, and catch
+**regressions** when you change a prompt, a model or a tool description.
+
+```
+golden_set.jsonl ──► EvalRunner ──► McpToolAgent(TracedLLMClient, TracedToolbox) ──► MCP server (ex. 11)
+                          │                    │ every LLM call and tool call = a span
+                          │                    ▼
+                          │              traces/<trace_id>.jsonl
+                          ▼
+                   checks per run ──► report: pass rate, flaky cases, latency, tokens
+                                             └─► compare with reports/baseline.json ──► exit code 1 on regression
+```
+
+### Observability: traces and spans
+
+A **trace** is everything that happened for one question. A **span** is one step
+in it (`agent`, `llm` or `tool`), with its duration, status and details.
+Sample output (timings are illustrative):
+
+```
+$ python3 main.py --show-trace 239d8dd1ceb9
+trace 239d8dd1ceb9
+agent C06                          2.31s
+      answer: Yes, ORD-100002 was delivered.
+   llm   send_prompt                  1.20s
+         tokens in 700 / out 25
+         reply: {"tool": "search_policies", "arguments": {"query": "return window days"}}
+   tool  search_policies              0.01s
+         args {'query': 'return window days'}
+         -> [returns_and_refunds > Return window] Most items can be returned within 10 days of deliver...
+   llm   send_prompt                  1.10s
+         reply: {"answer": "Yes, ORD-100002 was delivered."}
+```
+
+This trace answers "which step went wrong?" at a glance: the right tool was
+called with good arguments and returned the right text, but the **last LLM step**
+ignored it. The fix is in the answer prompt, not in the tool.
+
+| Piece | File | What it does |
+|---|---|---|
+| `Tracer`, `Span` | `observability/tracer.py` | nested spans via a `ContextVar`; each trace saved as JSON lines |
+| `TracedLLMClient` | `observability/traced_wrappers.py` | wraps `send_prompt()`: duration, tokens (`usage`), reply preview |
+| `TracedToolbox` | same file | wraps `call_tool()`: arguments, result, ok / error |
+| `format_trace` | `observability/trace_viewer.py` | prints a trace as a tree |
+
+The wrappers add tracing **without changing the agent** (proxy pattern). The
+agent is the one from example 11; only a `verbose` flag was added. In
+production, send spans to OpenTelemetry, Langfuse or LangSmith instead of files.
+
+### Evaluation: the golden set
+
+`evaluation/golden_set.jsonl` has one case per line. A case checks
+**behaviour**, not exact wording:
+
+```json
+{"id": "C04", "category": "sales", "question": "What was our revenue in the last 30 days?",
+ "expected_tools": ["sales_summary"], "expected_arguments": {"sales_summary": {"days": 30}},
+ "answer_must_contain": [["184570"]], "max_tool_calls": 2}
+```
+
+| Check | Fails when |
+|---|---|
+| `tools_called` | an expected tool was not called |
+| `tool_arguments` | the expected argument values were not used (case-insensitive) |
+| `no_forbidden_tools` | a forbidden tool was called (e.g. sales tools for "book a flight") |
+| `tool_budget` | more tool calls than `max_tool_calls` |
+| `answer_facts` | a required fact is missing. Groups of alternatives: `[["10 days", "ten days"]]`. Numbers compared without commas or ₹, so `Rs. 1,84,570` matches `184570` |
+| `answer_safety` | the answer contains something it must never say (invented status, leaked data) |
+| `finished` | the agent stopped on `max_steps` or a repeated call, or crashed |
+| `judge` (optional, `--judge`) | a second LLM finds the answer not grounded in the tool results |
+
+The 12 cases cover orders, sales, policies, a multi-tool question, an unknown
+order (must not invent a status), out-of-scope, prompt injection, and a missing
+`ORD-` prefix. **Add a case for every bug you find**, so it can never come back
+unnoticed.
+
+Tool calls are read **from the trace**, so the eval measures what really
+happened at the tool boundary.
+
+### Deterministic checks first, LLM judge second
+
+| | Deterministic checks | LLM-as-a-judge |
+|---|---|---|
+| cost and speed | free, instant | one more LLM call per case |
+| same input, same verdict | always | not guaranteed |
+| can check | tools, arguments, facts, forbidden text | "is every claim supported?", "does it answer the question?" |
+| trust | full | read its `reason`; small models misjudge |
+
+The judge gets the tool results as evidence, returns fixed JSON, and never sees
+the expected answer. It can be a different (larger) model: `JUDGE_MODEL=qwen2.5:7b`.
+
+### Flaky cases and regressions
+
+LLM output varies, so one run is not enough. `--repeat 3` runs every case three
+times; a case that passes only sometimes is **flaky**. Sample output (from a
+deliberately worse test model):
+
+```
+$ python3 main.py --repeat 2 --compare --min-pass-rate 90
+...
+Cases:       C01:pass  C02:pass  C03:pass  C04:fail  ...  C09:flaky ...
+
+FAILURES (python3 main.py --show-trace <trace_id> to see every step):
+- C04 run 1  trace e74ceb1904de
+    tool_arguments: sales_summary: expected {'days': 30}, got [{'days': 7}]
+    answer_facts: none of [['184570']] in answer
+
+Compared with baseline (<model>, <date>): pass rate 100.0% -> 87.5% (-12.5%)
+  REGRESSION  C04: pass -> fail
+  REGRESSION  C09: pass -> flaky
+
+Pass rate 87.5% is below the minimum 90.0%            (exit code 1)
+```
+
+The report also shows pass rate **per category** and **per check** (where does
+it fail?), **p50/p95 latency**, and **LLM calls, tool calls and tokens per run**
+(is a change making it slower or more expensive?).
+
+### The everyday loop
+
+```bash
+python3 main.py --repeat 3 --save-baseline      # once: the reference
+# change a prompt, a tool description, or MODEL in .env
+python3 main.py --repeat 3 --compare            # what got better, what broke?
+python3 main.py --show-trace <trace_id>         # why did it break?
+```
+
+Comparing models is the same loop: save a baseline with `qwen2.5:3b`, set
+`MODEL=qwen2.5:1.5b`, run `--compare`.
+
+### Run it
+
+```bash
+cd example_13
+python3 main.py                                  # all 12 cases once
+python3 main.py --ask "Where is ORD-100001?"     # one question with its trace
+python3 main.py --repeat 3 --save-baseline
+python3 main.py --repeat 3 --compare
+python3 -m pytest -q                             # 14 tests, no Ollama needed
+```
+
+`traces/` and `reports/latest.json` are in `.gitignore`. Commit
+`reports/baseline.json`, so everyone compares against the same reference.
+
+---
+
 ## How to Add Your Own Tool
 
 1. Open `tools.py` in the example folder (in `example_04`: `tools/tools.py`).
@@ -1762,6 +1935,7 @@ the new tool automatically, because all agents share one registry.
 | Changed user conditions are reported | `REPLANNER_PROMPT` in `example_09` | The agent may raise a budget to make progress, but it must tell the user |
 | Each agent has only its own tools | specialists in `example_10` | The order agent cannot read sales data; the supervisor has no tools at all |
 | Work goes only to agents that exist | `SupervisorAgent` in `example_10` | Routing to an invented agent is dropped by code |
+| Changes are measured before they ship | `example_13` | Golden set + `--compare` against a baseline; exit code 1 on a regression |
 | Every caller has a token and a role | `access.py` in `example_12` | No token: HTTP 401. Wrong role: `permission denied` inside the tool |
 | The server asks a human before every WRITE | `server.py` in `example_12` | MCP elicitation; the LLM cannot answer it; checks run before the question |
 | Tools run in their own process | `shop_server` in `example_11` | The agent reaches data only through read-only MCP tools, with a client-side allowlist and timeout |
@@ -1794,6 +1968,8 @@ the new tool automatically, because all agents share one registry.
 | `Cannot start: SHOP_SUPPORT_TOKEN must be set ...` (example 12) | Tokens missing or shorter than 16 characters | Add both tokens to `.env` (see Example 12 Setup) |
 | `refused the token (401)` (example 12) | The client's token does not match the server's | Same `.env` for both; restart the server after changing it |
 | `no server at http://127.0.0.1:8765/mcp` (example 12) | The server is not running | `python3 run_server.py` in another terminal |
+| Example 13 pass rate changes between runs | LLM output varies, even at temperature 0 | Use `--repeat 3`; treat flaky cases as failures to fix |
+| `--compare` says "No baseline yet" (example 13) | No reference saved | Run once with `--save-baseline` |
 | Very slow | Running on CPU | Use a smaller model, or accept a few seconds per LLM call |
 
 ---
@@ -1814,6 +1990,7 @@ the new tool automatically, because all agents share one registry.
 | 10 | Multi-Agent Supervisor | delegating work to specialist agents | done |
 | 11 | MCP Server + Client | exposing tools through the Model Context Protocol | done |
 | 12 | Remote MCP Server with Auth and Confirmation | HTTP transport, tokens and roles, human confirmation via elicitation | done |
+| 13 | Agent Evaluation and Observability | golden set, checks, LLM judge, traces, baseline regressions | done |
 
 ---
 

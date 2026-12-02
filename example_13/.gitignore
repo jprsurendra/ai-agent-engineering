@@ -1,0 +1,4 @@
+# one file per run: useful locally, noise in git
+traces/
+reports/latest.json
+# reports/baseline.json IS committed: it is the reference for --compare

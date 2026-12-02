@@ -1,4 +1,3 @@
-
 # ---------------------------------------------------------------------------
 # PART 2: The tool registry (the list of things the agent is allowed to do)
 # ---------------------------------------------------------------------------
@@ -13,15 +12,21 @@ class ToolRegistry:
     That sentence matters a lot: the LLM picks a tool by reading it.
     """
 
-    def __init__(self, *args):
+    def __init__(self, *tool_definitions: dict):
+        """
+        Optionally register tools right away. Each tool definition is a dict:
+            {"tool_name": ..., "tool_function": ..., "when_to_use": ...}
+        Example: ToolRegistry(*AVAILABLE_TOOLS)
+        """
         # tool name -> (python function, when-to-use description)
         self.registered_tools = {}
-        if args and len(args) > 0:
-            for tool_dict in args:
-                self.register_tool(**tool_dict)
+        for tool_definition in tool_definitions:
+            self.register_tool(**tool_definition)
 
     def register_tool(self, tool_name: str, tool_function, when_to_use: str):
-        """Add a new tool. This is the ONLY place you touch when adding a tool."""
+        """Add a new tool. Two tools with the same name would silently overwrite each other, so we stop that."""
+        if tool_name in self.registered_tools:
+            raise ValueError(f"Tool '{tool_name}' is already registered")
         self.registered_tools[tool_name] = (tool_function, when_to_use)
 
     def is_registered(self, tool_name: str) -> bool:

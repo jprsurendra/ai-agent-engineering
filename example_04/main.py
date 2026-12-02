@@ -1,8 +1,8 @@
 """
-main.py: runs examples 01, 02 and 03 one after another.
+main.py: runs the three agents (the ideas of examples 01, 02 and 03) one after another.
 
 How to run (from inside this folder):
-    cd example_01_03
+    cd example_04
     python3 main.py
 
 Needs a .env file (here or in a parent folder) with BASE_URL, API_KEY and MODEL.

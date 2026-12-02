@@ -1,3 +1,8 @@
+"""
+agent.py: the agent itself (decide -> execute -> answer).
+"""
+from .llm_client import LLMClient
+from .tool_registry import ToolRegistry
 
 # The special word the LLM uses when it thinks no tool is needed.
 NO_TOOL_NEEDED = "none"

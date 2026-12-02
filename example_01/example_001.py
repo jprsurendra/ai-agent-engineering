@@ -1,5 +1,5 @@
 """
-first_smallest_agent.py
+example_001.py
 =============================
 The smallest possible AI agent, written for beginners.
 
@@ -24,20 +24,14 @@ HOW TO RUN:
            BASE_URL=http://localhost:11434/v1
            API_KEY=ollama
            MODEL=qwen2.5:1.5b
-    3. python3 first_smallest_agent.py
+    3. From the repository root (the folder that contains example_01):
+           python3 -m example_01.example_001
 """
 
 import os
 from dotenv import load_dotenv
 
-# # PART 1: LLMClient:-  The LLM connection
-from example_01.llm_client import LLMClient
-# PART 2: ToolRegistry :- The tool registry (the list of things the agent is allowed to do)
-from example_01.tool_registry import ToolRegistry
-# PART 3: ToolUsingAgent:-  The agent (decide -> execute -> answer)
-from example_01.agent import ToolUsingAgent
-# PART 4: TOOLs :- The tools definations (ordinary Python functions, nothing AI about them)- get_current_date_time, flip_a_coin
-from example_01.tools import AVAILABLE_TOOLS
+from example_01 import AVAILABLE_TOOLS, LLMClient, ToolRegistry, ToolUsingAgent
 
 
 # PART 5: Wire everything together and try a few questions

@@ -1,0 +1,21 @@
+                    TAX INVOICE
+Sharma Office Supplies
+12, MI Road, Jaipur, Rajasthan 302001
+GSTIN: 08ABCDE1234F1Z5
+
+Invoice No : INV-2026-0451
+Invoice Date: 20-11-2026
+
+Bill To: Bharat Logistics Pvt Ltd, Mansarovar, Jaipur
+
+S.No  Description            Qty   Rate     Amount
+1     A4 Paper (500 sheets)   10   250.00   2,500.00
+2     Ball Pen Box             5   120.00     600.00
+3     Heavy Duty Stapler       2   350.00     700.00
+
+                               Sub Total :  3,800.00
+                               CGST @ 9% :    342.00
+                               SGST @ 9% :    342.00
+                               Grand Total: 4,484.00
+
+Amount in words: Rupees Four Thousand Four Hundred Eighty Four Only

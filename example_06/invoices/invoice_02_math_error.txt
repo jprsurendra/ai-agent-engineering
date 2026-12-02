@@ -1,0 +1,15 @@
+JAIPUR TECH SERVICES
+Shop 4, Vaishali Nagar, Jaipur
+GSTIN 08PQRST5678K1Z2
+
+INVOICE  JTS/1123          Date: 18/11/2026
+
+Item                         Qty    Unit Price    Total
+Laptop repair (motherboard)   1      4500          4500
+USB Keyboard                  2       800          1800
+
+Subtotal                                           6300
+GST 18%                                            1134
+TOTAL PAYABLE                                      7434
+
+Thank you for your business!

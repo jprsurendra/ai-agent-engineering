@@ -2147,6 +2147,18 @@ the new tool automatically, because all agents share one registry.
 | 12 | Remote MCP Server with Auth and Confirmation | HTTP transport, tokens and roles, human confirmation via elicitation | done |
 | 13 | Agent Evaluation and Observability | golden set, checks, LLM judge, traces, baseline regressions | done |
 | 14 | Improving the Agent with Experiments | prompt and tool-description variants, error analysis, dev/test split | done |
+| 15 | Production-Ready Agent | retries with backoff, timeouts, fallback model, response caching, cost/latency budget, circuit breaker | planned |
+| 16 | Agent as a Web API | FastAPI service, streaming replies (SSE), many users at once, per-session memory | planned |
+| 17 | Long-Term Memory | remembering user preferences, summarising long conversations, vector memory, no PII, "forget me" | planned |
+| 18 | Guardrails and Security | prompt-injection defence, PII redaction, input/output validation, red-team test set | planned |
+| 19 | Native Function Calling | OpenAI `tools` API (on Ollama), structured outputs, compared with JSON prompting via the eval | planned |
+| 20 | Graph-Based Orchestration | nodes, edges, conditional routing, checkpoints: first by hand, then with LangGraph | planned |
+| 21 | Durable Human-in-the-Loop Workflow | approval queue, pause/resume, resume after a crash (SQLite state) | planned |
+| 22 | Advanced RAG | hybrid search (BM25 + vectors), reranking, query rewriting, retrieval eval (recall@k) | planned |
+| 23 | Multi-Agent Collaboration Patterns | handoffs, writer-reviewer (critic), debate; compared with example 10's supervisor | planned |
+| 24 | Code-Executing Data Agent | an agent that writes and runs pandas code in a sandbox, resource limits, result validation | planned |
+| 25 | Deployment | Docker Compose (Ollama + MCP server + agent API), config, health checks, structured logs, OpenTelemetry | planned |
+| 26 | Capstone: ShopEasy AI Support Platform | everything from 01-25 in one system: API, MCP tools, memory, guardrails, eval, deployment | planned |
 
 ---
 

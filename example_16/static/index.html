@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ShopEasy Assistant</title>
+<style>
+  :root { --ink: #1f2933; --muted: #6b7785; --line: #e3e7ec; --accent: #0f6e5c; --bg: #f7f8fa; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--ink); background: var(--bg); }
+  main { max-width: 760px; margin: 0 auto; padding: 24px 16px; display: flex; flex-direction: column; height: 100vh; }
+  header { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 12px; }
+  h1 { font-size: 18px; margin: 0; }
+  #session { color: var(--muted); font-size: 12px; }
+  #log { flex: 1; overflow-y: auto; background: #fff; border: 1px solid var(--line); border-radius: 10px; padding: 16px; }
+  .msg { margin: 0 0 14px; white-space: pre-wrap; }
+  .msg b { display: block; font-size: 12px; color: var(--muted); font-weight: 600; }
+  .user { text-align: right; }
+  .steps { font-size: 12px; color: var(--muted); margin: -8px 0 14px; }
+  .meta { font-size: 11px; color: var(--muted); }
+  .problem { color: #9a3412; }
+  form { display: flex; gap: 8px; margin-top: 12px; }
+  input { flex: 1; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; font: inherit; }
+  button { padding: 10px 16px; border: 0; border-radius: 8px; background: var(--accent); color: #fff; font: inherit; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  #reset { background: transparent; color: var(--muted); border: 1px solid var(--line); }
+</style>
+</head>
+<body>
+<main>
+  <header><h1>ShopEasy Assistant</h1><span id="session">new conversation</span></header>
+  <div id="log"><p class="msg meta">Try: "Where is my order ORD-100001?" then "and can I return it after it arrives?"</p></div>
+  <form id="form">
+    <input id="text" autocomplete="off" maxlength="2000" placeholder="Ask about an order, sales or a shop policy" required>
+    <button id="send">Send</button>
+    <button id="reset" type="button" title="Start a new conversation">New</button>
+  </form>
+</main>
+<script>
+// The page streams from POST /chat/stream. EventSource only does GET, so we read the
+// response body ourselves and split it into Server-Sent Events.
+let sessionId = null;
+const log = document.getElementById("log"), form = document.getElementById("form");
+const text = document.getElementById("text"), send = document.getElementById("send");
+
+function add(className, label, body) {
+  const p = document.createElement("p");
+  p.className = "msg " + className;
+  const b = document.createElement("b"); b.textContent = label;
+  const span = document.createElement("span"); span.textContent = body;   // textContent: never inject HTML
+  p.append(b, span); log.append(p); log.scrollTop = log.scrollHeight;
+  return span;
+}
+
+function describe(name, data) {
+  if (name === "thinking") return "thinking (step " + data.step + ")";
+  if (name === "tool_call") return "using " + data.tool;
+  if (name === "tool_result") return data.tool + (data.ok ? " ✓" : " ✗");
+  return null;
+}
+
+async function ask(message) {
+  add("user", "You", message);
+  const steps = document.createElement("p"); steps.className = "steps"; log.append(steps);
+  send.disabled = true;
+  try {
+    const response = await fetch("/chat/stream", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(sessionId ? {message, session_id: sessionId} : {message}),
+    });
+    if (!response.ok) {
+      const body = await response.json().catch(() => ({}));
+      if (response.status === 404) { sessionId = null; }
+      add("problem", "Error " + response.status, (body.error && body.error.message) || "Request failed");
+      return;
+    }
+    const reader = response.body.getReader(), decoder = new TextDecoder();
+    let buffer = "";
+    for (;;) {
+      const {value, done} = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, {stream: true});
+      let end;
+      while ((end = buffer.indexOf("\n\n")) >= 0) {           // one complete event
+        const block = buffer.slice(0, end); buffer = buffer.slice(end + 2);
+        const name = (block.match(/^event: (.*)$/m) || [])[1];
+        const data = JSON.parse((block.match(/^data: (.*)$/m) || [, "{}"])[1]);
+        if (name === "session") { sessionId = data.session_id; document.getElementById("session").textContent = "session " + sessionId.slice(0, 8) + "…"; }
+        const step = describe(name, data);
+        if (step) steps.textContent += (steps.textContent ? "  ·  " : "") + step;
+        if (name === "answer") {
+          add(data.ok ? "" : "problem", "Assistant", data.reply);
+          add("meta", "", data.llm_calls + " LLM calls, " + data.cache_hits + " cached, " + data.seconds + " s");
+        }
+        if (name === "error") add("problem", "Busy", data.message);
+      }
+    }
+  } catch (error) {
+    add("problem", "Error", "Could not reach the server.");
+  } finally {
+    send.disabled = false; text.focus();
+  }
+}
+
+form.addEventListener("submit", (event) => {
+  event.preventDefault();
+  const message = text.value.trim();
+  if (message) { text.value = ""; ask(message); }
+});
+document.getElementById("reset").addEventListener("click", () => {
+  if (sessionId) fetch("/sessions/" + sessionId, {method: "DELETE"});
+  sessionId = null; log.innerHTML = ""; document.getElementById("session").textContent = "new conversation";
+});
+</script>
+</body>
+</html>

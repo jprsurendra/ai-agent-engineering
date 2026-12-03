@@ -31,6 +31,7 @@ No API keys, no cloud, no GPU required.
 - [Example 12: Remote MCP Server with Auth and Confirmation](#example-12-remote-mcp-server-with-auth-and-confirmation)
 - [Example 13: Agent Evaluation and Observability](#example-13-agent-evaluation-and-observability)
 - [Example 14: Improving the Agent with Experiments](#example-14-improving-the-agent-with-experiments)
+- [Example 15: Production-Ready Agent](#example-15-production-ready-agent)
 - [How to Add Your Own Tool](#how-to-add-your-own-tool)
 - [Safety Rules Used in Every Example](#safety-rules-used-in-every-example)
 - [Troubleshooting](#troubleshooting)
@@ -245,7 +246,7 @@ ai-agents/
     ├── agent/, mcp_client/, shop_server/  # from example 11: the system under test
 │   └── tests/
 │       └── test_eval_and_tracing.py       # 14 tests, no Ollama needed
-└── example_14/            # Experiments: prompt + tool-description variants, measured and compared
+├── example_14/            # Experiments: prompt + tool-description variants, measured and compared
     ├── main.py            #   leaderboard, error analysis, --confirm on held-out cases, --suggest
     ├── experiments/
     │   ├── variants/                      # v0_baseline, v1_answer_rules, v2_tool_descriptions, v3_combined
@@ -257,9 +258,24 @@ ai-agents/
     │   └── prompt_suggester.py            # an LLM drafts a new variant (for review)
     ├── evaluation/                        # example 13's eval + dev / test split (12 + 8 cases)
     ├── agent/, mcp_client/, shop_server/, observability/
+│   └── tests/
+│       ├── fakes.py                       # a prompt-sensitive scripted model
+│       └── test_experiments.py            # 10 tests, no Ollama needed
+└── example_15/            # Production-ready: retries, fallback, circuit breaker, cache, budgets
+    ├── main.py            #   two rounds of questions, --chaos, --primary-down, --chat
+    ├── service.py         #   SupportService: budget + deadline per request, friendly degraded replies
+    ├── resilience/
+    │   ├── errors.py                      # kinds of failure
+    │   ├── retry.py                       # backoff + jitter, Retry-After
+    │   ├── circuit_breaker.py             # closed / open / half-open
+    │   ├── cache.py                       # LRU + TTL response cache
+    │   ├── budget.py                      # calls, tokens, seconds, cost per request
+    │   ├── resilient_client.py            # all of the above around LLMClient
+    │   └── chaos.py                       # inject failures on purpose
+    ├── llm/               #   LLMClient with timeout, library retries OFF
+    ├── agent/, mcp_client/, shop_server/  # example 14's winning prompt and descriptions adopted
     └── tests/
-        ├── fakes.py                       # a prompt-sensitive scripted model
-        └── test_experiments.py            # 10 tests, no Ollama needed
+        └── test_resilience.py             # 17 tests, no Ollama needed
 ```
 
 There are two ways to read this repository:
@@ -423,6 +439,12 @@ cd example_14
 python3 main.py --list       # prompt / tool-description variants
 python3 main.py --confirm    # leaderboard on dev, winner checked on held-out test cases
 python3 -m pytest -q         # 10 tests, no Ollama needed
+```
+
+```bash
+cd example_15                # optional: FALLBACK_MODELS=qwen2.5:1.5b in .env
+python3 main.py --chaos 0.4  # retries, fallbacks, cache, budgets in action
+python3 -m pytest -q         # 17 tests, no Ollama needed
 ```
 
 ---
@@ -2028,6 +2050,132 @@ with `--variant`. If you change two things at once, you cannot tell which one he
 
 ---
 
+## Example 15: Production-Ready Agent
+
+**Goal:** the agent keeps answering when things go wrong: a slow model, a
+crashed Ollama, a rate limit, a runaway loop. The user always gets a reply, and
+the logs say exactly what happened.
+
+```
+SupportService.answer(question)          per request: RequestBudget + overall deadline
+  └─ McpToolAgent (unchanged)
+       └─ ResilientLLMClient.send_prompt()     same method as LLMClient
+            1. ResponseCache        same request recently? -> no model call
+            2. RequestBudget        too many calls / tokens / seconds? -> stop
+            3. primary model:  CircuitBreaker ─► retry (backoff + jitter) ─► LLMClient (timeout)
+               fallback model: CircuitBreaker ─► retry ─► LLMClient
+            4. nothing worked -> AllModelsFailed -> a friendly reply, the details in the log
+```
+
+### What each protection solves
+
+| Protection | File | Problem it solves |
+|---|---|---|
+| **Timeout** + library retries OFF | `llm/llm_client.py` | a hanging model blocks forever; the openai library silently retries twice by default |
+| **Error kinds** | `resilience/errors.py` | a timeout is worth retrying, a 400 is not, a missing model needs the fallback |
+| **Retry** with exponential backoff + jitter | `resilience/retry.py` | short glitches; jitter stops all users retrying at the same moment; honours `Retry-After` |
+| **Fallback models** | `resilience/resilient_client.py` | the primary model is down or not pulled: use `FALLBACK_MODELS` |
+| **Circuit breaker** | `resilience/circuit_breaker.py` | without it, every request waits timeout x retries for a dead model before falling back |
+| **Response cache** (LRU + TTL) | `resilience/cache.py` | the same request costs time and tokens again |
+| **Request budget** | `resilience/budget.py` | a runaway loop makes dozens of calls; also estimates cost on paid APIs |
+| **Overall deadline** | `service.py` | covers LLM **and** tool time for one question |
+| **Graceful degradation** | `service.py` | the user gets a friendly reply, never a stack trace |
+| **Chaos testing** | `resilience/chaos.py` | protections that never fired cannot be trusted |
+
+### Error kinds
+
+| Kind | Examples | Handling |
+|---|---|---|
+| `TransientLLMError` | timeout, connection refused, 429, 5xx | retry, then fallback; counts for the circuit breaker |
+| `ModelUnavailable` | 401, 403, 404 (`model not found`: not pulled) | no retry, straight to the fallback |
+| `BadRequestError` | 400, 422 | no retry, **no fallback**: another model will not fix our bug |
+| `BudgetExceeded` | 9th call for one question | stop this request |
+| `AllModelsFailed` | everything failed | friendly reply |
+
+### Circuit breaker
+
+```
+CLOSED ──(3 failures in a row)──► OPEN ──(30 s)──► HALF_OPEN ──(trial succeeds)──► CLOSED
+                                    ▲                   │
+                                    └──(trial fails)────┘
+```
+
+One "failure" is one request that failed **after all its retries** (the breaker
+sits outside the retry). While the circuit is OPEN, the model is skipped
+instantly. In the sample run below, requests take 0.3 s instead of about 2 s
+once the circuit opens.
+
+### Cache rules
+
+Only `temperature=0` requests are cached. Entries expire after 10 minutes, and
+the least recently used entry is dropped first. Only the **primary** model's
+replies are cached, so a weaker fallback answer is not served for 10 minutes
+after the primary recovers. In memory only; use Redis when several processes
+serve users.
+
+### What the user sees when things go wrong
+
+| Problem | Reply |
+|---|---|
+| `all_models_failed` | "Our assistant is having trouble right now. Please try again in a few minutes." |
+| `budget_exceeded` | "This question needs more steps than I can take at once. Please ask one thing at a time ..." |
+| `deadline` | "This is taking too long, sorry. Please try again in a moment." |
+| `bug` | "Something went wrong on our side. Please try again ..." (stack trace goes to the log) |
+
+### Sample run
+
+Sample output from a scripted model (`--primary-down`, `FALLBACK_MODELS=qwen2.5:1.5b`):
+
+```
+   (log) shopeasy.resilience: qwen2.5:3b attempt 1 failed (APITimeoutError: Request timed out.); retrying in 0.4 s
+   (log) shopeasy.resilience: qwen2.5:3b attempt 2 failed (APITimeoutError: Request timed out.); retrying in 0.6 s
+   (log) shopeasy.resilience: model qwen2.5:3b failed: HTTP 429: chaos: simulated HTTP 429
+   (log) shopeasy.resilience: falling back to qwen2.5:1.5b
+You   : Where is my order ORD-100001?
+Agent : ... shipped, expected delivery ...
+   [ok | qwen2.5:1.5b x2 | 2 LLM calls, 0 from cache | 1,141 tokens | 3.0 s]
+...  (after 3 failed requests the circuit opens: the primary is skipped)
+   (log) shopeasy.resilience: skipped qwen2.5:3b: circuit open
+   [ok | qwen2.5:1.5b x2 | 2 LLM calls, 0 from cache | 1,140 tokens | 0.3 s]
+
+RESILIENCE STATS (what a /metrics endpoint would show)
+   calls 16, cache_hits 0, retries 6, fallbacks 16, circuit_open_skips 13, all_models_failed 0, budget_exceeded 0
+   circuit breakers (/health): {'qwen2.5:3b': 'open', 'qwen2.5:1.5b': 'closed'}
+```
+
+Without chaos, round 2 asks the same questions again and every LLM step comes
+from the cache: `0 LLM calls, 2 from cache | 0 tokens | 0.0 s`.
+
+### Adopted from example 14
+
+`agent/prompts.py` is the winning prompt (`v3_combined`), and the tool
+docstrings in `shop_server/server.py` are its tool descriptions. That is step 5
+of the example 14 workflow.
+
+### Setup and run
+
+```
+# .env
+MODEL=qwen2.5:3b
+FALLBACK_MODELS=qwen2.5:1.5b        # optional, comma separated, tried in order
+LLM_TIMEOUT_SECONDS=60              # optional
+```
+
+```bash
+cd example_15
+python3 main.py                     # two rounds of the same questions: watch the cache
+python3 main.py --chaos 0.4         # 40% of the primary's calls fail: retries and fallbacks
+python3 main.py --primary-down      # the primary always fails: the circuit breaker opens
+python3 main.py --chat
+python3 -m pytest -q                # 17 tests, no Ollama needed, no real waiting
+```
+
+You can also test with a real outage: stop Ollama (`sudo systemctl stop ollama`),
+or set `MODEL` to a model you have not pulled (404 → `ModelUnavailable` →
+fallback without retries).
+
+---
+
 ## How to Add Your Own Tool
 
 1. Open `tools.py` in the example folder (in `example_04`: `tools/tools.py`).
@@ -2087,6 +2235,8 @@ the new tool automatically, because all agents share one registry.
 | Changed user conditions are reported | `REPLANNER_PROMPT` in `example_09` | The agent may raise a budget to make progress, but it must tell the user |
 | Each agent has only its own tools | specialists in `example_10` | The order agent cannot read sales data; the supervisor has no tools at all |
 | Work goes only to agents that exist | `SupervisorAgent` in `example_10` | Routing to an invented agent is dropped by code |
+| Every request has limits | `RequestBudget` + deadline in `example_15` | At most 8 LLM calls, 12,000 tokens and 90 s per question |
+| Errors never reach the user raw | `SupportService` in `example_15` | Friendly reply; details and stack traces only in the log |
 | Improvements are confirmed on held-out cases | `example_14` | Tune on the dev split; a winner must also beat the baseline on the test split |
 | Changes are measured before they ship | `example_13` | Golden set + `--compare` against a baseline; exit code 1 on a regression |
 | Every caller has a token and a role | `access.py` in `example_12` | No token: HTTP 401. Wrong role: `permission denied` inside the tool |
@@ -2125,6 +2275,8 @@ the new tool automatically, because all agents share one registry.
 | `--compare` says "No baseline yet" (example 13) | No reference saved | Run once with `--save-baseline` |
 | `unknown variant(s)` (example 14) | Folder name typed wrong, or no `prompt.txt` in it | `python3 main.py --list` |
 | `Suggestion rejected` (example 14) | The LLM dropped `<<TOOL_MENU>>` or mentioned case ids | Run `--suggest` again, or use a larger `SUGGEST_MODEL` |
+| Example 15 says "Our assistant is having trouble right now" | Every model failed | Read the `(log)` lines; check `ollama list` and `FALLBACK_MODELS` |
+| Example 15: every call is skipped for 30 s | The circuit breaker opened after 3 failures | Fix the model; the next trial call after 30 s closes it |
 | Very slow | Running on CPU | Use a smaller model, or accept a few seconds per LLM call |
 
 ---
@@ -2147,7 +2299,7 @@ the new tool automatically, because all agents share one registry.
 | 12 | Remote MCP Server with Auth and Confirmation | HTTP transport, tokens and roles, human confirmation via elicitation | done |
 | 13 | Agent Evaluation and Observability | golden set, checks, LLM judge, traces, baseline regressions | done |
 | 14 | Improving the Agent with Experiments | prompt and tool-description variants, error analysis, dev/test split | done |
-| 15 | Production-Ready Agent | retries with backoff, timeouts, fallback model, response caching, cost/latency budget, circuit breaker | planned |
+| 15 | Production-Ready Agent | retries with backoff, timeouts, fallback model, response caching, cost/latency budget, circuit breaker | done |
 | 16 | Agent as a Web API | FastAPI service, streaming replies (SSE), many users at once, per-session memory | planned |
 | 17 | Long-Term Memory | remembering user preferences, summarising long conversations, vector memory, no PII, "forget me" | planned |
 | 18 | Guardrails and Security | prompt-injection defence, PII redaction, input/output validation, red-team test set | planned |

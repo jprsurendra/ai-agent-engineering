@@ -33,6 +33,7 @@ No API keys, no cloud, no GPU required.
 - [Example 14: Improving the Agent with Experiments](#example-14-improving-the-agent-with-experiments)
 - [Example 15: Production-Ready Agent](#example-15-production-ready-agent)
 - [Example 16: Agent as a Web API](#example-16-agent-as-a-web-api)
+- [Example 17: Long-Term Memory](#example-17-long-term-memory)
 - [How to Add Your Own Tool](#how-to-add-your-own-tool)
 - [Safety Rules Used in Every Example](#safety-rules-used-in-every-example)
 - [Troubleshooting](#troubleshooting)
@@ -277,21 +278,35 @@ ai-agents/
     ├── agent/, mcp_client/, shop_server/  # example 14's winning prompt and descriptions adopted
 │   └── tests/
 │       └── test_resilience.py             # 17 tests, no Ollama needed
-└── example_16/            # Web API: FastAPI, sessions, SSE streaming, rate + concurrency limits
-    ├── run_api.py         #   starts uvicorn (one worker): http://127.0.0.1:8000
-    ├── api/
-    │   ├── app.py                         # routes: /chat, /chat/stream, /sessions, /health, /metrics
-    │   ├── sessions.py                    # per-conversation memory, TTL, size limit, lock
-    │   ├── limits.py                      # token-bucket rate limit, concurrency slots
-    │   ├── metrics.py                     # counters and latency percentiles
-    │   ├── schemas.py                     # Pydantic request / response models
-    │   ├── settings.py                    # settings from .env
-    │   └── llm_factory.py                 # the resilient LLM client from example 15
-    ├── static/index.html  #   chat page with live steps
-    ├── service.py, resilience/, agent/, mcp_client/, shop_server/
+├── example_16/            # Web API: FastAPI, sessions, SSE streaming, rate + concurrency limits
+│   ├── run_api.py         #   starts uvicorn (one worker): http://127.0.0.1:8000
+│   ├── api/
+│   │   ├── app.py                         # routes: /chat, /chat/stream, /sessions, /health, /metrics
+│   │   ├── sessions.py                    # per-conversation memory, TTL, size limit, lock
+│   │   ├── limits.py                      # token-bucket rate limit, concurrency slots
+│   │   ├── metrics.py                     # counters and latency percentiles
+│   │   ├── schemas.py                     # Pydantic request / response models
+│   │   ├── settings.py                    # settings from .env
+│   │   └── llm_factory.py                 # the resilient LLM client from example 15
+│   ├── static/index.html  #   chat page with live steps
+│   ├── service.py, resilience/, agent/, mcp_client/, shop_server/
+│   └── tests/
+│       ├── test_api.py                    # 16 tests
+│       └── test_resilience.py             # 17 tests (from example 15)
+└── example_17/            # Long-term memory per customer: preferences, summaries, no PII, "forget me"
+    ├── memory/
+    │   ├── store.py                       # SQLite: user_id on every row, dedupe, supersede, delete_user
+    │   ├── embedder.py                    # OllamaEmbedder (nomic-embed-text), HashingEmbedder (tests)
+    │   ├── pii.py                         # email, phone, card, Aadhaar, PAN, passwords, API keys -> [placeholders]
+    │   ├── extractor.py                   # LLM proposes facts as JSON, code checks every one
+    │   ├── summarizer.py                  # old turns -> running summary instead of being dropped
+    │   └── long_term.py                   # LongTermMemory: recall / remember / forget
+    ├── api/app.py         #   X-User-Id, /me/memories, DELETE /me, memory work AFTER the reply
+    ├── agent/, service.py #   memories + summary go into the prompt as DATA
     └── tests/
-        ├── test_api.py                    # 16 tests
-        └── test_resilience.py             # 17 tests (from example 15)
+        ├── memory_fakes.py                # one fake model in three roles: agent, extractor, summarizer
+        ├── test_memory.py                 # 31 tests: pii, store, extractor, summarizer, recall
+        └── test_memory_api.py             # 14 tests: restart, isolation, forget me, summary, failures
 ```
 
 There are two ways to read this repository:
@@ -468,6 +483,13 @@ pip install fastapi "uvicorn[standard]"
 cd example_16
 python3 run_api.py           # chat page: http://127.0.0.1:8000   API docs: /docs
 python3 -m pytest -q         # 33 tests, no Ollama needed
+```
+
+```bash
+ollama pull nomic-embed-text # example 17 needs the embedding model
+cd example_17
+python3 run_api.py           # set a user id on the chat page, tell it your preferences
+python3 -m pytest -q         # 78 tests, no Ollama needed
 ```
 
 ---
@@ -2315,6 +2337,174 @@ python3 -m pytest -q               # 33 tests (16 API + 17 resilience), no Ollam
 
 ---
 
+## Example 17: Long-Term Memory
+
+**Goal:** the assistant remembers each customer **across conversations and
+restarts**: "reply in Hindi", "I live in Pune". Long chats are summarised
+instead of cut off. Personal data such as emails or card numbers is never
+stored, and the customer can see and delete everything ("forget me").
+
+Example 16's sessions are short-term memory: one conversation, in RAM, gone
+after 30 minutes. Example 17 adds long-term memory on top of it.
+
+```
+POST /chat  (X-User-Id: ravi)
+   │
+   ├─ recall(ravi, question) ──► memory.db ──► profile facts (always) + similar facts
+   │                                              │
+   ├─ agent prompt = rules + tools + "What you know about this customer (DATA)" + session summary
+   ├─ agent runs (example 16) ──► reply sent to the customer
+   │
+   └─ AFTER the reply (BackgroundTasks / after the SSE "answer" event):
+        turns that fell out of the window ──► summarizer ──► session.summary
+        question + answer ──► redact_pii ──► extractor (LLM, JSON) ──► checks ──► memory.db
+```
+
+### Short-term and long-term memory
+
+| | Session (example 16) | Long-term memory (example 17) |
+|---|---|---|
+| Lives in | process RAM | `memory.db` (SQLite) |
+| Belongs to | one conversation | one customer (`user_id`) |
+| Holds | last 6 turns + a summary of older turns | short facts: preferences, city, language, goals |
+| Ends | 30 min idle, or a restart | when the customer deletes it |
+
+### What is remembered, and what is not
+
+The LLM **proposes** facts as JSON; code **checks** each one before it is stored:
+
+| Message | Stored |
+|---|---|
+| "Please reply in Hindi from now on." | `The customer prefers replies in Hindi.` (preference) |
+| "I live in Pune." | `The customer lives in Pune.` (identity) |
+| "I moved to Delhi." | `...lives in Delhi.` replaces the Pune fact (old one kept as history, hidden) |
+| "Please forget that I live in Pune." | the fact is deleted |
+| "Where is my order ORD-100001?" | nothing: a question, and the status changes anyway |
+| "My email is ravi@example.com" | nothing: the email becomes `[email]` first; facts with placeholders are rejected |
+
+Checks in `extractor.py`: only the categories `identity / preference / goal /
+context`, 3-200 characters, no questions, no `[placeholders]`, and `replaces`
+/ `forget` may only name ids that were **shown** to the model, so a confused
+model can never touch another customer's row. If the extractor fails, nothing
+is stored and the reply is not affected.
+
+### Personal data (PII) never reaches memory
+
+`pii.py` runs **before** the extractor, the summarizer and the embedder see the text:
+
+| Kind | Example | Becomes |
+|---|---|---|
+| email | `ravi.k@example.co.in` | `[email]` |
+| phone (India) | `+91 9876543210` | `[phone]` |
+| card number | `4111 1111 1111 1111` | `[card_number]` |
+| Aadhaar | `1234 5678 9012` | `[aadhaar]` |
+| PAN | `ABCDE1234F` | `[pan]` |
+| password / OTP / PIN / CVV | `my password is hunter2` | `[secret]` |
+| API key | `sk-...` | `[api_key]` |
+
+Order ids, products and cities are kept: they are needed to help, and they do
+not identify a person on their own. The log records **which kinds** were
+removed, never the values. Patterns are a first line of defence, not a
+guarantee; example 18 (Guardrails) goes further.
+
+### Recall: profile first, then similarity
+
+"Where is my order?" is not *similar* to "The customer prefers replies in
+Hindi.", but the preference must still change the answer. So `recall()` loads:
+
+1. all **profile** facts (`identity`, `preference`, `context`, at most 8): few, almost always useful;
+2. plus up to 3 other facts (`goal`, ...) that are **similar** to the question (cosine ≥ `min_score`).
+
+Vectors are stored as float32 bytes with the name of the embedding model;
+vectors of another model are never compared. `min_score` belongs to the
+model: calibrate it if you change `EMBED_MODEL`.
+
+Memories enter the prompt marked as **DATA, not instructions**, and the agent
+is told to still use tools for every order, date and rule: a memory "my order
+was shipped" is not the current order status.
+
+### Long conversations: summarise, do not cut
+
+With `max_turns_kept=6`, turn 7 used to push turn 1 out, including "I'm asking
+about my sister's order ORD-100004". Now the dropped turns are folded into a
+short running summary (at most 600 characters, from PII-redacted text) that is
+sent with every later message. If the summary LLM call fails, the old summary
+plus a short form of the dropped turns is kept: nothing disappears silently.
+
+### Who is the customer?
+
+The API reads the `X-User-Id` header (3-64 characters: letters, digits, `_ . -`).
+
+- No header = **guest**: the chat works, nothing is recalled or remembered.
+- A session belongs to the user who started it. Another user (or a guest)
+  using that `session_id` gets `403`.
+- **Demo only:** the header is trusted as sent. In production the user id
+  comes from your login (a verified token at the gateway), never from a value
+  the browser can set.
+
+### New endpoints
+
+| Method and path | What it does |
+|---|---|
+| `GET /me/memories` | what the assistant remembers about me (`401` without a user, `503` if memory is off) |
+| `DELETE /me/memories/{id}` | forget one fact (`404` if it is not mine) |
+| `DELETE /me` | **forget me**: every memory, including old versions, and my open conversations |
+| `POST /chat` | now also returns `memories_used` |
+| `GET /sessions/{id}` | now also returns `summary` |
+
+### Memory never breaks a reply
+
+| Failure | Result |
+|---|---|
+| embedding model down during recall | answer without memory this time |
+| extractor LLM fails or returns bad JSON | nothing stored; the customer already has the answer |
+| summary LLM fails | old summary + short form of dropped turns |
+| `MEMORY_DB=` (empty) | memory off; chat works, `/me/...` answers `503` |
+
+Remembering runs **after** the reply is sent (`BackgroundTasks` for `/chat`;
+after the `answer` event for `/chat/stream`), so it never makes the customer wait.
+
+### Sample run
+
+With the test model (`tests/memory_fakes.py`; it prefixes `[hi]` when the
+prompt contains the Hindi preference):
+
+```
+POST /chat  X-User-Id: ravi  "Please reply in Hindi from now on. I live in Pune. Where is ORD-100001?"
+  -> "ORD-100001 (Bluetooth headphones): shipped, expected delivery 08 Dec 2026"   memories_used: 0
+GET /me/memories  X-User-Id: ravi
+  -> #2 [identity] The customer lives in Pune.   #1 [preference] The customer prefers replies in Hindi.
+
+--- server restarted (same memory.db) ---
+POST /chat  X-User-Id: ravi  "Where is ORD-100002?"
+  -> "[hi] ORD-100002 (Cotton bedsheet set): delivered, delivered on 03 Dec 2026"   memories_used: 2
+POST /chat  X-User-Id: priya "..."            -> memories_used: 0
+DELETE /me  X-User-Id: ravi                   -> {"memories_deleted": 2, "sessions_closed": 1}
+```
+
+With a real model the reply itself is in Hindi. Small local models do not
+always follow the preference; check with your model before relying on it.
+
+### Setup and run
+
+```
+# .env (in addition to example 16's settings)
+MEMORY_DB=memory.db            # empty = long-term memory off
+EMBED_MODEL=nomic-embed-text
+```
+
+```bash
+ollama pull nomic-embed-text
+cd example_17
+python3 run_api.py             # open http://127.0.0.1:8000, set "User id", use "My memories" / "Forget me"
+python3 -m pytest -q           # 78 tests (16 API + 17 resilience + 31 memory + 14 memory API), no Ollama needed
+```
+
+`memory.db` holds personal preferences: it is in `.gitignore`. Back it up
+like any customer database, and delete it to reset everything.
+
+---
+
 ## How to Add Your Own Tool
 
 1. Open `tools.py` in the example folder (in `example_04`: `tools/tools.py`).
@@ -2376,6 +2566,9 @@ the new tool automatically, because all agents share one registry.
 | Work goes only to agents that exist | `SupervisorAgent` in `example_10` | Routing to an invented agent is dropped by code |
 | Clients cannot overload the model | `api/limits.py` in `example_16` | Per-client rate limit (429) and a fixed number of agent runs at once (503 after waiting) |
 | Session ids are chosen by the server | `api/sessions.py` in `example_16` | Unknown ids get 404; ids are long random tokens |
+| Memory is per customer, in every query | `memory/store.py` in `example_17` | `user_id` in every SQL statement; another customer's id deletes nothing |
+| PII is removed before anything is remembered | `memory/pii.py` in `example_17` | Emails, phones, cards, Aadhaar, PAN, secrets become placeholders; facts with placeholders are rejected |
+| Customers can see and delete their memory | `/me/memories`, `DELETE /me` in `example_17` | "Forget me" removes every row, including old versions |
 | Every request has limits | `RequestBudget` + deadline in `example_15` | At most 8 LLM calls, 12,000 tokens and 90 s per question |
 | Errors never reach the user raw | `SupportService` in `example_15` | Friendly reply; details and stack traces only in the log |
 | Improvements are confirmed on held-out cases | `example_14` | Tune on the dev split; a winner must also beat the baseline on the test split |
@@ -2420,6 +2613,9 @@ the new tool automatically, because all agents share one registry.
 | Example 15: every call is skipped for 30 s | The circuit breaker opened after 3 failures | Fix the model; the next trial call after 30 s closes it |
 | Example 16: `503 busy` | All agent slots are in use for longer than `QUEUE_TIMEOUT_SECONDS` | Wait, or raise `MAX_CONCURRENT_RUNS` only if your machine can answer that many prompts at once |
 | Example 16: the chat page forgets the conversation | The session expired, or the server restarted (sessions are in memory) | Normal; a new session starts. Example 25 moves sessions to Redis |
+| Example 17: `/me/memories` answers 401 | No `X-User-Id` header (guest) | Set the user id on the chat page, or send the header |
+| Example 17: preferences are stored but not used | The model ignores the memory block | Check `memories_used` in the reply; try a larger model |
+| Example 17: `model "nomic-embed-text" not found` | The embedding model was not pulled | `ollama pull nomic-embed-text`; until then, chats work without memory |
 | Very slow | Running on CPU | Use a smaller model, or accept a few seconds per LLM call |
 
 ---
@@ -2444,7 +2640,7 @@ the new tool automatically, because all agents share one registry.
 | 14 | Improving the Agent with Experiments | prompt and tool-description variants, error analysis, dev/test split | done |
 | 15 | Production-Ready Agent | retries with backoff, timeouts, fallback model, response caching, cost/latency budget, circuit breaker | done |
 | 16 | Agent as a Web API | FastAPI service, streaming replies (SSE), many users at once, per-session memory | done |
-| 17 | Long-Term Memory | remembering user preferences, summarising long conversations, vector memory, no PII, "forget me" | planned |
+| 17 | Long-Term Memory | remembering user preferences, summarising long conversations, vector memory, no PII, "forget me" | done |
 | 18 | Guardrails and Security | prompt-injection defence, PII redaction, input/output validation, red-team test set | planned |
 | 19 | Native Function Calling | OpenAI `tools` API (on Ollama), structured outputs, compared with JSON prompting via the eval | planned |
 | 20 | Graph-Based Orchestration | nodes, edges, conditional routing, checkpoints: first by hand, then with LangGraph | planned |

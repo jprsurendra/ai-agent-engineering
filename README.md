@@ -34,6 +34,7 @@ No API keys, no cloud, no GPU required.
 - [Example 15: Production-Ready Agent](#example-15-production-ready-agent)
 - [Example 16: Agent as a Web API](#example-16-agent-as-a-web-api)
 - [Example 17: Long-Term Memory](#example-17-long-term-memory)
+- [Example 22: Advanced RAG](#example-22-advanced-rag)
 - [How to Add Your Own Tool](#how-to-add-your-own-tool)
 - [Safety Rules Used in Every Example](#safety-rules-used-in-every-example)
 - [Troubleshooting](#troubleshooting)
@@ -293,20 +294,36 @@ ai-agents/
 │   └── tests/
 │       ├── test_api.py                    # 16 tests
 │       └── test_resilience.py             # 17 tests (from example 15)
-└── example_17/            # Long-term memory per customer: preferences, summaries, no PII, "forget me"
-    ├── memory/
-    │   ├── store.py                       # SQLite: user_id on every row, dedupe, supersede, delete_user
-    │   ├── embedder.py                    # OllamaEmbedder (nomic-embed-text), HashingEmbedder (tests)
-    │   ├── pii.py                         # email, phone, card, Aadhaar, PAN, passwords, API keys -> [placeholders]
-    │   ├── extractor.py                   # LLM proposes facts as JSON, code checks every one
-    │   ├── summarizer.py                  # old turns -> running summary instead of being dropped
-    │   └── long_term.py                   # LongTermMemory: recall / remember / forget
-    ├── api/app.py         #   X-User-Id, /me/memories, DELETE /me, memory work AFTER the reply
-    ├── agent/, service.py #   memories + summary go into the prompt as DATA
-    └── tests/
-        ├── memory_fakes.py                # one fake model in three roles: agent, extractor, summarizer
-        ├── test_memory.py                 # 31 tests: pii, store, extractor, summarizer, recall
-        └── test_memory_api.py             # 14 tests: restart, isolation, forget me, summary, failures
+├── example_17/            # Long-term memory per customer: preferences, summaries, no PII, "forget me"
+│   ├── memory/
+│   │   ├── store.py                       # SQLite: user_id on every row, dedupe, supersede, delete_user
+│   │   ├── embedder.py                    # OllamaEmbedder (nomic-embed-text), HashingEmbedder (tests)
+│   │   ├── pii.py                         # email, phone, card, Aadhaar, PAN, passwords, API keys -> [placeholders]
+│   │   ├── extractor.py                   # LLM proposes facts as JSON, code checks every one
+│   │   ├── summarizer.py                  # old turns -> running summary instead of being dropped
+│   │   └── long_term.py                   # LongTermMemory: recall / remember / forget
+│   ├── api/app.py         #   X-User-Id, /me/memories, DELETE /me, memory work AFTER the reply
+│   ├── agent/, service.py #   memories + summary go into the prompt as DATA
+│   └── tests/
+│       ├── memory_fakes.py                # one fake model in three roles: agent, extractor, summarizer
+│       ├── test_memory.py                 # 31 tests: pii, store, extractor, summarizer, recall
+│       └── test_memory_api.py             # 14 tests: restart, isolation, forget me, summary, failures
+└── example_22/            # Advanced RAG: hybrid BM25 + vectors (RRF), rewrite, rerank, checked citations, eval
+    ├── main.py            #   ask / --chat / --search / --eval [--offline] / --serve (MCP)
+    ├── help_center/       #   10 Markdown documents (policies, payments + PAY- codes, installation, ...)
+    ├── rag/
+    │   ├── documents.py, chunker.py       # sections kept; chunks never cross a heading or cut a sentence
+    │   ├── bm25.py                        # keyword ranking from scratch; codes like PAY-409 stay whole
+    │   ├── embedder.py, vector_index.py   # nomic-embed-text, numpy cosine, embedding cache per model
+    │   ├── hybrid.py                      # BM25 + vectors fused by Reciprocal Rank Fusion
+    │   ├── rewriter.py                    # follow-ups and Hinglish -> standalone English query
+    │   ├── reranker.py                    # one LLM call scores all candidates; drops unrelated ones
+    │   ├── answer.py                      # [S1] citations checked by code, NOT_FOUND
+    │   ├── pipeline.py                    # rewrite -> retrieve -> rerank -> answer
+    │   └── evaluation.py                  # hit@1, hit@3, MRR, context words, not-found
+    ├── rag_server.py      #   MCP tool search_help_center (read-only, no LLM)
+    ├── evals/golden.jsonl #   27 questions
+    └── tests/             #   40 tests, no Ollama needed
 ```
 
 There are two ways to read this repository:
@@ -490,6 +507,13 @@ ollama pull nomic-embed-text # example 17 needs the embedding model
 cd example_17
 python3 run_api.py           # set a user id on the chat page, tell it your preferences
 python3 -m pytest -q         # 78 tests, no Ollama needed
+```
+
+```bash
+cd example_22
+python3 main.py --eval --offline   # retrieval scores without Ollama
+python3 main.py "What does PAY-409 mean?"
+python3 -m pytest -q         # 40 tests, no Ollama needed
 ```
 
 ---
@@ -2505,6 +2529,170 @@ like any customer database, and delete it to reset everything.
 
 ---
 
+## Example 22: Advanced RAG
+
+**Goal:** answer questions from the ShopEasy help center **correctly, with
+sources, and with numbers that prove it**. Example 08 was a mini RAG: word
+windows, vectors only, top-k, answer. This example fixes what breaks first in
+real use, and measures each fix.
+
+```
+question (+ chat history)
+  1. rewrite   follow-up / Hinglish -> standalone English query      LLM, only when needed
+  2. retrieve  BM25 top 20 + vector top 20 -> Reciprocal Rank Fusion  no LLM
+  3. rerank    one LLM call scores the top 8, keeps 3, drops unrelated
+  4. answer    only from those sources; [S1] labels checked by code; NOT_FOUND if not covered
+```
+
+> Examples 18-21 are still planned. Example 22 does not depend on them: it is
+> self-contained like every example.
+
+### The help center
+
+`help_center/` has 10 Markdown documents: the five policies of example 11, plus
+payments and EMI (with error codes `PAY-402`, `PAY-409`, `PAY-503`),
+installation (`AC-150`, `TV-55U`, ...), size exchanges, gift cards, and
+account and privacy. Codes matter: they are where keyword search beats vectors.
+
+### What each step fixes
+
+| Problem in a simple RAG | Example | Fix | File |
+|---|---|---|---|
+| A chunk mixes two topics | 200-word window holds "Payment methods" and "Error codes" | chunks follow `##` sections and whole sentences, with sentence overlap | `chunker.py` |
+| Vectors blur exact codes | `PAY-409` looks like `PAY-402` to an embedding model | BM25 keeps `pay-409` as one rare, high-weight token | `bm25.py` |
+| Keywords miss paraphrases | "amount deducted, order failed" vs "Money debited but no order" | vector search, fused with BM25 | `hybrid.py` |
+| Scores on different scales | `0.7 * cosine + 0.3 * keyword` has no stable meaning | **RRF**: `sum 1 / (60 + rank)`, ranks only | `hybrid.py` |
+| Follow-ups search for "that" | "and how long does that take?" | rewrite with the history; codes must survive | `rewriter.py` |
+| Hinglish vs English documents | "paisa kat gaya par order nahi bana" | rewrite to English before searching | `rewriter.py` |
+| Top-k always returns something | "Can I pay with Bitcoin?" gets the payment page | reranker `min_score` drops unrelated passages: **not found** | `reranker.py` |
+| Invented sources | answer cites `[S7]` with 3 sources | labels checked; invalid removed; no label -> `unverified` | `answer.py` |
+| Re-embedding everything on start | every chunk embedded again on every run | cache by content hash, per model | `vector_index.py` |
+
+Every LLM step is optional and **fails safe**: rewrite fails -> the original
+question; rerank fails -> the fused order (and `reranked=False`); embedding
+server down -> BM25 only. The result lists what was degraded.
+
+### See why a chunk was found
+
+```bash
+python3 main.py --search "money got cut but no order came" --mode hybrid
+```
+```
+1. payments_and_emi.md > Money debited but no order   [bm25#1 vector#1]
+   If money was taken from your account but no order was created, it is returned ...
+2. shipping_and_delivery.md > Cancelling an order   [bm25#2 vector#2]
+```
+
+`--mode bm25` / `--mode vector` show each list alone; `--source warranty_policy.md`
+searches one file (a metadata filter).
+
+### Measure, do not guess: `--eval`
+
+`evals/golden.jsonl` has 27 questions: codes, policies, paraphrases, synonyms,
+follow-ups (with history), Hinglish, and 3 questions the help center does
+**not** answer. A case names the answer **text** (`must_contain`), not a chunk
+id, so the same golden set works for every chunker and every mode.
+
+| Column | Meaning |
+|---|---|
+| `hit@1`, `hit@3` | share of answerable questions with the answer in the top 1 / top 3 |
+| `MRR` | mean of 1/rank (rank 1 = 1.0, rank 2 = 0.5, missed = 0) |
+| `words` | words in the top 3 chunks = what the answer LLM must read |
+| `not-found` | unanswerable questions for which **nothing** was returned |
+
+Offline run (`--offline`: no Ollama; "vector" is the bag-of-words **test**
+embedder, so its row is not a real semantic search):
+
+```
+config                        hit@1  hit@3    MRR  words  not-found   missed (not in top 3)
+200-word windows + bm25        0.62   0.83  0.741    366        1/3   g07, g21, g23, g24
+sections + bm25                 0.5   0.88  0.684    107        1/3   g14, g21, g22
+sections + vector              0.62   0.75  0.691    107        0/3   g04, g06, g07, g21, g22, g24
+sections + hybrid              0.58   0.83  0.722    114        0/3   g14, g21, g22, g24
+```
+
+How to read it:
+
+- 200-word windows look good at hit@1 because each window is nearly a whole
+  file. The `words` column shows the price: 3.4x more text for the LLM to read,
+  and more chances to mix topics. Never compare hit@k without context size.
+- The follow-ups (g21, g22) and Hinglish questions (g23, g24) fail in every
+  retrieval-only row: no search can fix a query that does not say what it means.
+  That is the rewriter's job.
+- Retrieval alone almost never says "not found" (0/3 with vectors: there is
+  always a nearest neighbour). Only the reranker's `min_score` can.
+
+With Ollama (`python3 main.py --eval`), two more rows run the LLM steps:
+`hybrid + rewrite` and `hybrid + rewrite + rerank`. Run it with your models:
+the numbers depend on them. A weak reranker can also **hurt**; the tests
+show a case where a word-counting reranker drops a correct synonym match.
+Keep a step only if the eval says it helps.
+
+### Sample run
+
+With the scripted test model (`tests/fakes.py`; a real model writes fuller answers):
+
+```
+You: What does error PAY-409 mean?
+Assistant [answered]: PAY-409 means the payment is still pending with the bank. [S1]
+  [S1] payments_and_emi.md > Payment error codes
+  (8 candidates -> 2 sources, reranked=True; ...)
+
+You: and how long does that take?
+  (searched for: How long does a pending PAY-409 payment take to be reversed automatically?)
+Assistant [answered]: Do not pay again: a pending payment is confirmed or reversed automatically within 30 minutes. [S1]
+
+You: Can I pay with Bitcoin?
+Assistant [not_found]: Sorry, I could not find this in the ShopEasy help center. Please contact support.
+  (8 candidates -> 0 sources, reranked=True; ...)
+```
+
+The "not found" reply costs no answer-LLM call: the reranker dropped every
+candidate, so there was nothing to answer from.
+
+### The help center as an MCP tool
+
+```bash
+python3 main.py --serve      # stdio MCP server "shopeasy-help"
+```
+
+One read-only tool, `search_help_center(query, source="all", k=3)`, returns
+passages labelled `[file > section]`; plus the resource `help://index`. The
+tool makes **no LLM call** (hybrid retrieval only): fast and deterministic.
+The calling agent decides when to search and writes the answer. Unknown
+sources (`../.env`) and `k` outside 1-5 are refused. Any MCP client can use it,
+including example 11's agent and Claude Desktop.
+
+### When to use a vector database
+
+For a few hundred chunks, a numpy matrix is enough (well under a millisecond
+per search). Use Chroma, Qdrant or pgvector for millions of chunks, filters on
+many fields, or several writers. Only `vector_index.py` changes.
+
+### Setup and run
+
+```
+# .env
+BASE_URL=http://localhost:11434/v1
+API_KEY=ollama
+MODEL=qwen2.5:3b
+EMBED_MODEL=nomic-embed-text
+```
+
+```bash
+ollama pull nomic-embed-text
+cd example_22
+python3 main.py --eval --offline              # no Ollama needed
+python3 main.py --eval                        # real embeddings + rewrite + rerank rows
+python3 main.py "Can I get no-cost EMI with a debit card?"
+python3 main.py --chat                        # try a follow-up: "and with a credit card?"
+python3 -m pytest -q                          # 40 tests, no Ollama needed
+```
+
+`rag_cache/` (embeddings) is created on the first run and is in `.gitignore`.
+
+---
+
 ## How to Add Your Own Tool
 
 1. Open `tools.py` in the example folder (in `example_04`: `tools/tools.py`).
@@ -2568,6 +2756,8 @@ the new tool automatically, because all agents share one registry.
 | Session ids are chosen by the server | `api/sessions.py` in `example_16` | Unknown ids get 404; ids are long random tokens |
 | Memory is per customer, in every query | `memory/store.py` in `example_17` | `user_id` in every SQL statement; another customer's id deletes nothing |
 | PII is removed before anything is remembered | `memory/pii.py` in `example_17` | Emails, phones, cards, Aadhaar, PAN, secrets become placeholders; facts with placeholders are rejected |
+| Answers cite sources that exist | `rag/answer.py` in `example_22` | Labels like `[S7]` that were not given are removed; uncited answers are marked `unverified` |
+| No source, no answer | `rag/reranker.py`, `rag/answer.py` in `example_22` | Unrelated passages are dropped; then "not found" without asking the LLM |
 | Customers can see and delete their memory | `/me/memories`, `DELETE /me` in `example_17` | "Forget me" removes every row, including old versions |
 | Every request has limits | `RequestBudget` + deadline in `example_15` | At most 8 LLM calls, 12,000 tokens and 90 s per question |
 | Errors never reach the user raw | `SupportService` in `example_15` | Friendly reply; details and stack traces only in the log |
@@ -2616,6 +2806,9 @@ the new tool automatically, because all agents share one registry.
 | Example 17: `/me/memories` answers 401 | No `X-User-Id` header (guest) | Set the user id on the chat page, or send the header |
 | Example 17: preferences are stored but not used | The model ignores the memory block | Check `memories_used` in the reply; try a larger model |
 | Example 17: `model "nomic-embed-text" not found` | The embedding model was not pulled | `ollama pull nomic-embed-text`; until then, chats work without memory |
+| Example 22: `KeyError: 'BASE_URL'` with `--eval` | `.env` missing | `cp .env_sample .env`, or use `--eval --offline` |
+| Example 22: "vector search off" in the output | The embedding server did not answer | `ollama pull nomic-embed-text`; until then BM25 alone is used |
+| Example 22: everything is "not found" | Reranker `min_score` too high for your model | Lower `min_score` in `rag/reranker.py`, then check `--eval` |
 | Very slow | Running on CPU | Use a smaller model, or accept a few seconds per LLM call |
 
 ---
@@ -2645,7 +2838,7 @@ the new tool automatically, because all agents share one registry.
 | 19 | Native Function Calling | OpenAI `tools` API (on Ollama), structured outputs, compared with JSON prompting via the eval | planned |
 | 20 | Graph-Based Orchestration | nodes, edges, conditional routing, checkpoints: first by hand, then with LangGraph | planned |
 | 21 | Durable Human-in-the-Loop Workflow | approval queue, pause/resume, resume after a crash (SQLite state) | planned |
-| 22 | Advanced RAG | hybrid search (BM25 + vectors), reranking, query rewriting, retrieval eval (recall@k) | planned |
+| 22 | Advanced RAG | hybrid search (BM25 + vectors), reranking, query rewriting, retrieval eval (recall@k) | done |
 | 23 | Multi-Agent Collaboration Patterns | handoffs, writer-reviewer (critic), debate; compared with example 10's supervisor | planned |
 | 24 | Code-Executing Data Agent | an agent that writes and runs pandas code in a sandbox, resource limits, result validation | planned |
 | 25 | Deployment | Docker Compose (Ollama + MCP server + agent API), config, health checks, structured logs, OpenTelemetry | planned |

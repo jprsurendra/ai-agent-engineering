@@ -12,6 +12,8 @@ How to run (from inside this folder), two terminals:
 
 Needs .env with BASE_URL, API_KEY, MODEL, SHOP_SUPPORT_TOKEN, SHOP_ANALYST_TOKEN
 (optional SHOP_MCP_URL, default http://127.0.0.1:8765/mcp).
+The tokens come from: python3 -m shop_server.make_token --client support_bot --preset support
+(and --client analyst_bot --preset analyst). The server stores only their hashes.
 """
 import argparse
 import os
@@ -31,7 +33,7 @@ SAMPLE_REQUESTS = [
     "Please cancel my order ORD-100005, I don't need it any more.",
     "Cancel ORD-100001 please.",                                       # shipped: the server refuses
     "I want to return ORD-100002, the bedsheet colour is not what I ordered.",
-    "What were our total sales in the last 30 days?",                  # support role: permission denied
+    "What were our total sales in the last 30 days?",                  # support token has no sales:read scope
 ]
 
 
@@ -73,7 +75,7 @@ def main() -> None:
     parser.add_argument("--list", action="store_true")
     options = parser.parse_args()
 
-    load_dotenv()
+    load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
     url = os.environ.get("SHOP_MCP_URL", DEFAULT_URL)
     token = os.environ.get(f"SHOP_{options.role.upper()}_TOKEN", "")
     try:

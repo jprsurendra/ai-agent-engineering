@@ -1,14 +1,17 @@
 """
-server.py: the ShopEasy MCP server, now with WRITE tools, roles and human confirmation.
+server.py: the ShopEasy MCP server, now with WRITE tools, scopes and human confirmation.
 
 Compared with example 11:
 
     example 11                          example 12
     ------------------------------      ----------------------------------------------
     stdio (child process, local only)   streamable-http (a real network service)
-    anyone who can start it may use it  bearer token per caller -> role -> permissions
+    anyone who can start it may use it  bearer token per client -> scopes
     read-only tools                     + cancel_order, request_return (WRITE)
     -                                   the SERVER asks the human to confirm every write
+
+UPDATED (book chapter 13): tokens are checked against HASHES with an expiry, every client has
+its own SCOPES (not a shared role), and AuditMiddleware (audit.py) logs every tool call.
 
 Every tool starts with require_permission(). Every WRITE tool also has a
 confirmation step built with MCP ELICITATION:
@@ -32,7 +35,6 @@ The resolver may run more than once for one call (the protocol can retry), so it
 only CHECKS; it never changes anything.
 """
 import logging
-from collections.abc import Mapping
 from typing import Annotated
 
 from mcp.server.elicitation import AcceptedElicitation, ElicitationResult
@@ -43,7 +45,8 @@ from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
 from . import shop_data
-from .access import require_permission
+from .access import TokenTable, require_scope
+from .audit import AuditMiddleware
 
 audit_log = logging.getLogger("shopeasy.audit")
 
@@ -69,16 +72,18 @@ def human_said_yes(answer: ElicitationResult[ConfirmAction]) -> bool:
     return isinstance(answer, AcceptedElicitation) and answer.data.confirm is True
 
 
-def create_server(tokens: Mapping[str, str]) -> MCPServer:
-    """Build the server for a given {token: role} map (from access.load_tokens(), or test tokens)."""
+def create_server(table: TokenTable) -> MCPServer:
+    """Build the server for a token table (from access.load_token_table(), or a test table)."""
     server = MCPServer(
         "shopeasy",
         instructions="ShopEasy customer service tools. WRITE tools ask the human to confirm first.",
         log_level="ERROR",
+        middleware=[AuditMiddleware(table)],
     )
 
-    def allowed(ctx: Context, permission: str) -> str:
-        return require_permission(ctx.headers, permission, tokens)
+    def allowed(ctx: Context, scope: str) -> str:
+        """The caller's client_id, or ToolError. Every tool calls this FIRST."""
+        return require_scope(ctx.headers, scope, table).client_id
 
     # ------------------------------------------------ READ tools
     @server.tool(annotations=READ_ONLY)
@@ -122,12 +127,12 @@ def create_server(tokens: Mapping[str, str]) -> MCPServer:
                      answer: Annotated[ElicitationResult[ConfirmAction], Resolve(ask_to_confirm_cancel)]) -> str:
         """WRITE: cancel ONE order that has not been shipped yet. The customer is asked to confirm first.
         Use only when the customer clearly asks to cancel."""
-        role = allowed(ctx, "orders:write")
+        client = allowed(ctx, "orders:write")
         if not human_said_yes(answer):
-            audit_log.info("cancel_order %s NOT confirmed (role=%s)", order_id, role)
+            audit_log.info("cancel_order %s NOT confirmed (client=%s)", order_id, client)
             return "Not done: the customer did not confirm the cancellation."
         result = run_safely(shop_data.cancel_order, order_id)
-        audit_log.info("cancel_order %s DONE (role=%s): %s", order_id, role, result)
+        audit_log.info("cancel_order %s DONE (client=%s): %s", order_id, client, result)
         return result
 
     # ------------------------------------------------ WRITE tool 2: request_return
@@ -142,12 +147,12 @@ def create_server(tokens: Mapping[str, str]) -> MCPServer:
                        answer: Annotated[ElicitationResult[ConfirmAction], Resolve(ask_to_confirm_return)]) -> str:
         """WRITE: create a return for ONE delivered order inside the return window. reason: 5-200 characters,
         in the customer's words. The customer is asked to confirm first. Use only when the customer asks to return."""
-        role = allowed(ctx, "orders:write")
+        client = allowed(ctx, "orders:write")
         if not human_said_yes(answer):
-            audit_log.info("request_return %s NOT confirmed (role=%s)", order_id, role)
+            audit_log.info("request_return %s NOT confirmed (client=%s)", order_id, client)
             return "Not done: the customer did not confirm the return."
         result = run_safely(shop_data.request_return, order_id, reason)
-        audit_log.info("request_return %s DONE (role=%s): %s", order_id, role, result)
+        audit_log.info("request_return %s DONE (client=%s): %s", order_id, client, result)
         return result
 
     return server

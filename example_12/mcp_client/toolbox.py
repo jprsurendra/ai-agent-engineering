@@ -83,7 +83,8 @@ class McpToolbox:
     def _explain(self, error: BaseException) -> str:
         text = " ".join(str(e) for e in _leaf_errors(error))
         if self._last_http_status == 401:
-            return f"the server at {self.server_url} refused the token (401). Check SHOP_*_TOKEN in .env"
+            return (f"the server at {self.server_url} refused the token (401): missing, wrong, expired or "
+                    f"revoked. Check SHOP_*_TOKEN in .env, or make a new one with shop_server.make_token")
         if "connect" in text.lower() or "refused" in text.lower():
             return f"no server at {self.server_url}. Start it first: python3 run_server.py"
         return f"could not connect to {self.server_url}: {text[:200]}"

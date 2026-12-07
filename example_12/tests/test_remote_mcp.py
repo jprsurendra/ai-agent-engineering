@@ -1,7 +1,7 @@
 """
-Tests for example 12 (remote MCP server with tokens, roles and confirmation). No Ollama needed.
+Tests for example 12 (remote MCP server with tokens, scopes and confirmation). No Ollama needed.
 
-The tests start the REAL server (run_server.py) on a free port with test tokens,
+The tests start the REAL server (run_server.py) on a free port with a test token table,
 and talk to it over HTTP, exactly like main.py does. Tests that change data get
 their own fresh server, because the data lives in the server's memory.
 
@@ -13,6 +13,7 @@ import os
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -22,30 +23,47 @@ import pytest
 
 from agent import McpToolAgent
 from mcp_client import McpToolbox, ServerConnectionError
-from shop_server import AccessConfigError, load_tokens
+from shop_server.access import PRESETS, token_hash
 
 FOLDER = Path(__file__).resolve().parent.parent
-SUPPORT, ANALYST = "test-support-token-0001", "test-analyst-token-0001"
+# Test tokens: 32+ characters, as the server requires. Never real tokens.
+SUPPORT = "test-support-token-0001-aaaaaaaaaaaa"   # secret-scan: ignore
+ANALYST = "test-analyst-token-0001-bbbbbbbbbbbb"   # secret-scan: ignore
+EXPIRED = "test-expired-token-0001-cccccccccccc"   # secret-scan: ignore
+
+
+def make_table(now: float | None = None) -> dict:
+    """The server's token table for the tests: hashes only, like the real server_tokens.json."""
+    now = now or time.time()
+    return {
+        token_hash(SUPPORT): {"client_id": "support_bot", "scopes": list(PRESETS["support"]), "expires_at": now + 3600},
+        token_hash(ANALYST): {"client_id": "analyst_bot", "scopes": list(PRESETS["analyst"]), "expires_at": now + 3600},
+        token_hash(EXPIRED): {"client_id": "old_bot", "scopes": list(PRESETS["support"]), "expires_at": now - 60},
+    }
 
 
 @contextmanager
-def running_server():
+def running_server(extra_env: dict | None = None, stderr_file=None):
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
-    environment = {**os.environ, "SHOP_SUPPORT_TOKEN": SUPPORT, "SHOP_ANALYST_TOKEN": ANALYST}
-    process = subprocess.Popen([sys.executable, "run_server.py", "--port", str(port)], cwd=FOLDER,
-                               env=environment, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    try:
-        for _ in range(100):                       # wait up to 10 s for the port to open
-            with socket.socket() as connection:
-                if connection.connect_ex(("127.0.0.1", port)) == 0:
-                    break
-            time.sleep(0.1)
-        yield f"http://127.0.0.1:{port}/mcp"
-    finally:
-        process.terminate()
-        process.wait(timeout=10)
+    with tempfile.TemporaryDirectory() as folder:
+        table_file = Path(folder) / "server_tokens.json"
+        table_file.write_text(json.dumps(make_table()), encoding="utf-8")
+        environment = {**os.environ, "SHOP_TOKENS_FILE": str(table_file), **(extra_env or {})}
+        process = subprocess.Popen([sys.executable, "run_server.py", "--port", str(port)], cwd=FOLDER,
+                                   env=environment, stdout=subprocess.DEVNULL,
+                                   stderr=stderr_file or subprocess.DEVNULL)
+        try:
+            for _ in range(100):                       # wait up to 10 s for the port to open
+                with socket.socket() as connection:
+                    if connection.connect_ex(("127.0.0.1", port)) == 0:
+                        break
+                time.sleep(0.1)
+            yield f"http://127.0.0.1:{port}/mcp"
+        finally:
+            process.terminate()
+            process.wait(timeout=10)
 
 
 @pytest.fixture(scope="module")
@@ -90,17 +108,15 @@ def call(name, **arguments):
 
 def test_wrong_token_is_refused_with_a_clear_message(shared_url):
     with pytest.raises(ServerConnectionError, match="401"):
-        using(shared_url, "not-a-real-token-123", call("get_order_status", order_id="ORD-100001"))
+        using(shared_url, "not-a-real-token-123-xxxxxxxxxxxxxxxx", call("get_order_status", order_id="ORD-100001"))
 
 
-def test_server_will_not_start_with_a_weak_token(monkeypatch):
-    monkeypatch.setenv("SHOP_SUPPORT_TOKEN", "short")
-    monkeypatch.setenv("SHOP_ANALYST_TOKEN", ANALYST)
-    with pytest.raises(AccessConfigError):
-        load_tokens()
+def test_expired_token_is_refused(shared_url):
+    with pytest.raises(ServerConnectionError, match="expired"):
+        using(shared_url, EXPIRED, call("get_order_status", order_id="ORD-100001"))
 
 
-# ---------------- Authorization (roles) ----------------
+# ---------------- Authorization (scopes) ----------------
 
 def test_tools_are_listed_and_write_tools_are_marked(shared_url):
     async def body(toolbox):
@@ -110,10 +126,10 @@ def test_tools_are_listed_and_write_tools_are_marked(shared_url):
     assert '"answer"' not in menu          # the confirmation is not an argument the LLM can fill in
 
 
-def test_each_role_can_use_only_its_own_tools(shared_url):
+def test_each_client_can_use_only_its_own_scopes(shared_url):
     assert using(shared_url, SUPPORT, call("get_order_status", order_id="ORD-100001")).ok
     denied = using(shared_url, SUPPORT, call("sales_summary", days=30))
-    assert not denied.ok and "permission denied: the 'support' role" in denied.text
+    assert not denied.ok and "permission denied: client 'support_bot' has no 'sales:read' scope" in denied.text
 
     assert using(shared_url, ANALYST, call("sales_summary", days=30)).ok
     assert not using(shared_url, ANALYST, call("get_order_status", order_id="ORD-100001")).ok

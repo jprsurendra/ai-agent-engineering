@@ -100,125 +100,125 @@ ai-agents/
 │   ├── tools.py           #   calculate_expression, generate_otp
 │   └── safe_calculator.py #   math WITHOUT eval()
 ├── example_03/            # MULTI-STEP agent: a loop of tools
-    ├── example_003.py
-    ├── agent.py           #   MultiStepAgent: loop + safety limits
-    ├── llm_client.py
-    ├── tool_registry.py
-    ├── tools.py           #   get_today_date, days_between_dates, calculate_expression
+│   ├── example_003.py
+│   ├── agent.py           #   MultiStepAgent: loop + safety limits
+│   ├── llm_client.py
+│   ├── tool_registry.py
+│   ├── tools.py           #   get_today_date, days_between_dates, calculate_expression
 │   └── safe_calculator.py
 ├── example_04/            # ONE generic code base for the agents of examples 01-03
-    ├── main.py            #   entry point: runs all three agents
-    ├── llm/
-    │   └── llm_client.py  #   LLMClient
-    ├── tools/
-    │   ├── tools.py       #   ALL tools of the application (@agent_tool)
-    │   ├── tool_registry.py
-    │   └── safe_calculator.py
-    ├── agents/
-    │   ├── prompts.py
-    │   ├── base_agent.py                  # BaseAgent (parent)
-    │   ├── single_tool_agent.py           # SingleToolAgent        (idea of example 01)
-    │   ├── tool_with_arguments_agent.py   # ToolWithArgumentsAgent (idea of example 02)
-    │   └── multi_step_agent.py            # MultiStepAgent         (idea of example 03)
+│   ├── main.py            #   entry point: runs all three agents
+│   ├── llm/
+│   │   └── llm_client.py  #   LLMClient
+│   ├── tools/
+│   │   ├── tools.py       #   ALL tools of the application (@agent_tool)
+│   │   ├── tool_registry.py
+│   │   └── safe_calculator.py
+│   ├── agents/
+│   │   ├── prompts.py
+│   │   ├── base_agent.py                  # BaseAgent (parent)
+│   │   ├── single_tool_agent.py           # SingleToolAgent        (idea of example 01)
+│   │   ├── tool_with_arguments_agent.py   # ToolWithArgumentsAgent (idea of example 02)
+│   │   └── multi_step_agent.py            # MultiStepAgent         (idea of example 03)
 │   └── tests/
 │       └── test_examples.py               # 16 tests, no Ollama needed
 ├── example_05/            # Customer Support Ticket Triage (built on the example_04 design)
-    ├── main.py            #   scripted demo, or --chat to talk to the agent
-    ├── llm/llm_client.py  #   + conversation history
-    ├── memory/
-    │   └── conversation_memory.py         # ConversationMemory
-    ├── tools/
-    │   ├── tools.py                       # READ and WRITE support tools
-    │   ├── order_database.py              # fake orders, refunds, tickets
-    │   └── tool_registry.py               # + which tools need confirmation
-    ├── agents/
-    │   ├── base_agent.py                  # BaseAgent + before_running_tool() hook
-    │   ├── tool_with_arguments_agent.py
-    │   └── support_agent.py               # SupportAgent: memory + yes/no confirmation
+│   ├── main.py            #   scripted demo, or --chat to talk to the agent
+│   ├── llm/llm_client.py  #   + conversation history
+│   ├── memory/
+│   │   └── conversation_memory.py         # ConversationMemory
+│   ├── tools/
+│   │   ├── tools.py                       # READ and WRITE support tools
+│   │   ├── order_database.py              # fake orders, refunds, tickets
+│   │   └── tool_registry.py               # + which tools need confirmation
+│   ├── agents/
+│   │   ├── base_agent.py                  # BaseAgent + before_running_tool() hook
+│   │   ├── tool_with_arguments_agent.py
+│   │   └── support_agent.py               # SupportAgent: memory + yes/no confirmation
 │   └── tests/
 │       └── test_support_agent.py          # 15 tests, no Ollama needed
 ├── example_06/            # Invoice Processing Pipeline (a workflow with ONE LLM step)
-    ├── main.py            #   processes every file in invoices/
-    ├── invoices/          #   5 sample invoices (clean, wrong maths, messy, duplicate, not an invoice)
-    ├── models/
-    │   └── invoice_models.py              # Pydantic: Invoice, LineItem
-    ├── pipeline/
-    │   ├── extractor.py                   # LLM extraction + self-correction loop
-    │   ├── rules.py                       # business rules (code, no LLM)
-    │   ├── steps.py                       # PipelineStep parent + 5 child steps
-    │   ├── invoice_pipeline.py            # runs the steps in order
-    │   ├── context.py                     # InvoiceContext, ProcessingStatus
-    │   └── invoice_store.py               # fake accounts database
+│   ├── main.py            #   processes every file in invoices/
+│   ├── invoices/          #   5 sample invoices (clean, wrong maths, messy, duplicate, not an invoice)
+│   ├── models/
+│   │   └── invoice_models.py              # Pydantic: Invoice, LineItem
+│   ├── pipeline/
+│   │   ├── extractor.py                   # LLM extraction + self-correction loop
+│   │   ├── rules.py                       # business rules (code, no LLM)
+│   │   ├── steps.py                       # PipelineStep parent + 5 child steps
+│   │   ├── invoice_pipeline.py            # runs the steps in order
+│   │   ├── context.py                     # InvoiceContext, ProcessingStatus
+│   │   └── invoice_store.py               # fake accounts database
 │   └── tests/
 │       └── test_invoice_pipeline.py       # 19 tests, no Ollama needed
 ├── example_07/            # Database Query Assistant (Text-to-SQL)
-    ├── main.py            #   sample questions, or --chat
-    ├── database/
-    │   ├── sample_database.py             # builds shop.db (seeded, dates relative to today)
-    │   └── schema_reader.py               # describes the ALLOWED tables to the LLM
-    ├── sql_safety/
-    │   ├── sql_guard.py                   # SqlCheck parent + 4 child checks
-    │   └── query_executor.py              # read-only file + SQLite authorizer + time limit
-    ├── assistant/
-    │   ├── sql_writer.py                  # LLM writes SQL, self-corrects on errors
-    │   └── database_assistant.py          # rows -> short answer
+│   ├── main.py            #   sample questions, or --chat
+│   ├── database/
+│   │   ├── sample_database.py             # builds shop.db (seeded, dates relative to today)
+│   │   └── schema_reader.py               # describes the ALLOWED tables to the LLM
+│   ├── sql_safety/
+│   │   ├── sql_guard.py                   # SqlCheck parent + 4 child checks
+│   │   └── query_executor.py              # read-only file + SQLite authorizer + time limit
+│   ├── assistant/
+│   │   ├── sql_writer.py                  # LLM writes SQL, self-corrects on errors
+│   │   └── database_assistant.py          # rows -> short answer
 │   └── tests/
 │       └── test_database_assistant.py     # 22 tests, no Ollama needed
 ├── example_08/            # Research & Synthesis Agent (mini RAG with citations)
-    ├── main.py            #   sample questions, or --chat
-    ├── documents/         #   the knowledge base: 5 policy documents (.md)
-    ├── llm/
-    │   └── embedding_client.py            # nomic-embed-text, with its two prefixes
-    ├── knowledge/
-    │   ├── document_loader.py
-    │   ├── chunker.py                     # chunks never cross a heading; overlap
-    │   ├── vector_index.py                # cosine similarity + JSON cache
-    │   └── retriever.py                   # top-k with a minimum score
-    ├── research/
-    │   ├── query_planner.py               # 1 question -> 1-3 search queries
-    │   ├── citation_checker.py            # every sentence cited, no fake numbers
-    │   └── research_agent.py              # plan -> retrieve -> check -> write -> verify
+│   ├── main.py            #   sample questions, or --chat
+│   ├── documents/         #   the knowledge base: 5 policy documents (.md)
+│   ├── llm/
+│   │   └── embedding_client.py            # nomic-embed-text, with its two prefixes
+│   ├── knowledge/
+│   │   ├── document_loader.py
+│   │   ├── chunker.py                     # chunks never cross a heading; overlap
+│   │   ├── vector_index.py                # cosine similarity + JSON cache
+│   │   └── retriever.py                   # top-k with a minimum score
+│   ├── research/
+│   │   ├── query_planner.py               # 1 question -> 1-3 search queries
+│   │   ├── citation_checker.py            # every sentence cited, no fake numbers
+│   │   └── research_agent.py              # plan -> retrieve -> check -> write -> verify
 │   └── tests/
 │       └── test_research_agent.py         # 13 tests, fake LLM AND fake embeddings
 ├── example_09/            # Planner-Executor agent with re-planning (trip planning)
-    ├── main.py            #   2 sample requests (one needs re-planning), or --chat
-    ├── tools/
-    │   ├── travel_data.py                 # fake trains, buses, hotels, attractions
-    │   ├── travel_tools.py                # 4 tools; NoResultsFound when nothing matches
-    │   └── tool_registry.py
-    ├── planning/
-    │   ├── models.py                      # Plan (Pydantic), StepRecord
-    │   ├── planner.py                     # Planner, and its child Replanner
-    │   ├── step_executor.py               # runs ONE step: picks a tool with earlier results
-    │   └── plan_execute_agent.py          # plan -> execute -> re-plan -> report
+│   ├── main.py            #   2 sample requests (one needs re-planning), or --chat
+│   ├── tools/
+│   │   ├── travel_data.py                 # fake trains, buses, hotels, attractions
+│   │   ├── travel_tools.py                # 4 tools; NoResultsFound when nothing matches
+│   │   └── tool_registry.py
+│   ├── planning/
+│   │   ├── models.py                      # Plan (Pydantic), StepRecord
+│   │   ├── planner.py                     # Planner, and its child Replanner
+│   │   ├── step_executor.py               # runs ONE step: picks a tool with earlier results
+│   │   └── plan_execute_agent.py          # plan -> execute -> re-plan -> report
 │   └── tests/
 │       └── test_plan_execute_agent.py     # 17 tests, no Ollama needed
 ├── example_10/            # Multi-Agent Supervisor (one supervisor, three specialists)
-    ├── main.py            #   5 sample requests, or --chat
-    ├── policies/          #   the shop's policy documents (same as example 08)
-    ├── tools/
-    │   ├── order_tools.py                 # ORDER_TOOLS  (order_support only)
-    │   ├── sales_tools.py                 # SALES_TOOLS  (sales_analytics only)
-    │   └── policy_tools.py                # POLICY_TOOLS (policy only)
-    ├── agents/
-    │   ├── contracts.py                   # AgentTask, AgentReport, RoutingPlan
-    │   ├── specialist_agent.py            # SpecialistAgent: the parent of every specialist
-    │   ├── specialists.py                 # OrderSupportAgent, SalesAnalyticsAgent, PolicyAgent
-    │   └── supervisor.py                  # SupervisorAgent: route -> delegate -> combine
+│   ├── main.py            #   5 sample requests, or --chat
+│   ├── policies/          #   the shop's policy documents (same as example 08)
+│   ├── tools/
+│   │   ├── order_tools.py                 # ORDER_TOOLS  (order_support only)
+│   │   ├── sales_tools.py                 # SALES_TOOLS  (sales_analytics only)
+│   │   └── policy_tools.py                # POLICY_TOOLS (policy only)
+│   ├── agents/
+│   │   ├── contracts.py                   # AgentTask, AgentReport, RoutingPlan
+│   │   ├── specialist_agent.py            # SpecialistAgent: the parent of every specialist
+│   │   ├── specialists.py                 # OrderSupportAgent, SalesAnalyticsAgent, PolicyAgent
+│   │   └── supervisor.py                  # SupervisorAgent: route -> delegate -> combine
 │   └── tests/
 │       └── test_multi_agent.py            # 12 tests, no Ollama needed
 ├── example_11/            # MCP Server + Client (tools live in another process)
-    ├── main.py            #   sample questions, --chat, or --list (no LLM needed)
-    ├── run_server.py      #   starts the MCP server on stdio
-    ├── policies/
-    ├── shop_server/
-    │   ├── shop_data.py                   # plain business logic, no MCP
-    │   └── server.py                      # MCPServer "shopeasy": 5 tools + policy resources
-    ├── mcp_client/
-    │   └── toolbox.py                     # McpToolbox: connect, discover, menu, call_tool
-    ├── agent/
-    │   ├── prompts.py
-    │   └── mcp_agent.py                   # McpToolAgent: tool loop with discovered tools
+│   ├── main.py            #   sample questions, --chat, or --list (no LLM needed)
+│   ├── run_server.py      #   starts the MCP server on stdio
+│   ├── policies/
+│   ├── shop_server/
+│   │   ├── shop_data.py                   # plain business logic, no MCP
+│   │   └── server.py                      # MCPServer "shopeasy": 5 tools + policy resources
+│   ├── mcp_client/
+│   │   └── toolbox.py                     # McpToolbox: connect, discover, menu, call_tool
+│   ├── agent/
+│   │   ├── prompts.py
+│   │   └── mcp_agent.py                   # McpToolAgent: tool loop with discovered tools
 │   └── tests/
 │       └── test_mcp.py                    # 11 tests (one starts the real server), no Ollama needed
 ├── example_12/            # Remote MCP server: HTTP, hashed tokens + scopes, audit, Origin check, WRITE confirmation
@@ -239,49 +239,49 @@ ai-agents/
 │       ├── test_remote_mcp.py             # 11 tests against a real server
 │       └── test_security.py               # 31 tests: tokens, make_token, audit, health, Origin/Host, limits
 ├── example_13/            # Evaluation (golden set, checks, baseline) + observability (traces)
-    ├── main.py            #   run the eval, --repeat, --compare, --show-trace, --ask
-    ├── observability/
-    │   ├── tracer.py                      # Tracer, Span -> traces/<id>.jsonl
-    │   ├── traced_wrappers.py             # TracedLLMClient, TracedToolbox (no agent changes)
-    │   └── trace_viewer.py                # prints a trace as a tree
-    ├── evaluation/
-    │   ├── golden_set.jsonl               # 12 cases
-    │   ├── cases.py                       # EvalCase (Pydantic)
-    │   ├── checks.py                      # deterministic checks
-    │   ├── judge.py                       # optional LLM-as-a-judge
-    │   ├── runner.py                      # EvalRunner: run, trace, check
-    │   └── report.py                      # pass rates, flaky, latency, tokens, baseline comparison
-    ├── agent/, mcp_client/, shop_server/  # from example 11: the system under test
+│   ├── main.py            #   run the eval, --repeat, --compare, --show-trace, --ask
+│   ├── observability/
+│   │   ├── tracer.py                      # Tracer, Span -> traces/<id>.jsonl
+│   │   ├── traced_wrappers.py             # TracedLLMClient, TracedToolbox (no agent changes)
+│   │   └── trace_viewer.py                # prints a trace as a tree
+│   ├── evaluation/
+│   │   ├── golden_set.jsonl               # 12 cases
+│   │   ├── cases.py                       # EvalCase (Pydantic)
+│   │   ├── checks.py                      # deterministic checks
+│   │   ├── judge.py                       # optional LLM-as-a-judge
+│   │   ├── runner.py                      # EvalRunner: run, trace, check
+│   │   └── report.py                      # pass rates, flaky, latency, tokens, baseline comparison
+│   ├── agent/, mcp_client/, shop_server/  # from example 11: the system under test
 │   └── tests/
 │       └── test_eval_and_tracing.py       # 14 tests, no Ollama needed
 ├── example_14/            # Experiments: prompt + tool-description variants, measured and compared
-    ├── main.py            #   leaderboard, error analysis, --confirm on held-out cases, --suggest
-    ├── experiments/
-    │   ├── variants/                      # v0_baseline, v1_answer_rules, v2_tool_descriptions, v3_combined
-    │   ├── variant.py                     # load prompt.txt + variant.json
-    │   ├── described_toolbox.py           # test new tool descriptions without changing the server
-    │   ├── error_analysis.py              # failure types -> what to change
-    │   ├── experiment_runner.py           # same eval for every variant
-    │   ├── leaderboard.py                 # pick the winner, confirm on the test split
-    │   └── prompt_suggester.py            # an LLM drafts a new variant (for review)
-    ├── evaluation/                        # example 13's eval + dev / test split (12 + 8 cases)
-    ├── agent/, mcp_client/, shop_server/, observability/
+│   ├── main.py            #   leaderboard, error analysis, --confirm on held-out cases, --suggest
+│   ├── experiments/
+│   │   ├── variants/                      # v0_baseline, v1_answer_rules, v2_tool_descriptions, v3_combined
+│   │   ├── variant.py                     # load prompt.txt + variant.json
+│   │   ├── described_toolbox.py           # test new tool descriptions without changing the server
+│   │   ├── error_analysis.py              # failure types -> what to change
+│   │   ├── experiment_runner.py           # same eval for every variant
+│   │   ├── leaderboard.py                 # pick the winner, confirm on the test split
+│   │   └── prompt_suggester.py            # an LLM drafts a new variant (for review)
+│   ├── evaluation/                        # example 13's eval + dev / test split (12 + 8 cases)
+│   ├── agent/, mcp_client/, shop_server/, observability/
 │   └── tests/
 │       ├── fakes.py                       # a prompt-sensitive scripted model
 │       └── test_experiments.py            # 10 tests, no Ollama needed
 ├── example_15/            # Production-ready: retries, fallback, circuit breaker, cache, budgets
-    ├── main.py            #   two rounds of questions, --chaos, --primary-down, --chat
-    ├── service.py         #   SupportService: budget + deadline per request, friendly degraded replies
-    ├── resilience/
-    │   ├── errors.py                      # kinds of failure
-    │   ├── retry.py                       # backoff + jitter, Retry-After
-    │   ├── circuit_breaker.py             # closed / open / half-open
-    │   ├── cache.py                       # LRU + TTL response cache
-    │   ├── budget.py                      # calls, tokens, seconds, cost per request
-    │   ├── resilient_client.py            # all of the above around LLMClient
-    │   └── chaos.py                       # inject failures on purpose
-    ├── llm/               #   LLMClient with timeout, library retries OFF
-    ├── agent/, mcp_client/, shop_server/  # example 14's winning prompt and descriptions adopted
+│   ├── main.py            #   two rounds of questions, --chaos, --primary-down, --chat
+│   ├── service.py         #   SupportService: budget + deadline per request, friendly degraded replies
+│   ├── resilience/
+│   │   ├── errors.py                      # kinds of failure
+│   │   ├── retry.py                       # backoff + jitter, Retry-After
+│   │   ├── circuit_breaker.py             # closed / open / half-open
+│   │   ├── cache.py                       # LRU + TTL response cache
+│   │   ├── budget.py                      # calls, tokens, seconds, cost per request
+│   │   ├── resilient_client.py            # all of the above around LLMClient
+│   │   └── chaos.py                       # inject failures on purpose
+│   ├── llm/               #   LLMClient with timeout, library retries OFF
+│   ├── agent/, mcp_client/, shop_server/  # example 14's winning prompt and descriptions adopted
 │   └── tests/
 │       └── test_resilience.py             # 17 tests, no Ollama needed
 ├── example_16/            # Web API: FastAPI, sessions, SSE streaming, rate + concurrency limits

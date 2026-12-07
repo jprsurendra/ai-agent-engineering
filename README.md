@@ -221,20 +221,23 @@ ai-agents/
     │   └── mcp_agent.py                   # McpToolAgent: tool loop with discovered tools
 │   └── tests/
 │       └── test_mcp.py                    # 11 tests (one starts the real server), no Ollama needed
-├── example_12/            # Remote MCP server: HTTP, tokens, roles, WRITE tools with human confirmation
-    ├── main.py            #   the agent as 'support' or 'analyst' (--as), --chat, --list
-    ├── run_server.py      #   starts the HTTP server (http://127.0.0.1:8765/mcp)
-    ├── policies/
-    ├── shop_server/
-    │   ├── shop_data.py                   # logic, incl. cancel_order / request_return (idempotent)
-    │   ├── access.py                      # tokens -> roles -> permissions
-    │   ├── server.py                      # tools; WRITE tools ask the human (elicitation)
-    │   └── http_app.py                    # BearerTokenMiddleware in front of /mcp
-    ├── mcp_client/
-    │   └── toolbox.py                     # McpToolbox over HTTP: token, confirm(), clear errors
-    ├── agent/                             # McpToolAgent, unchanged from example 11
+├── example_12/            # Remote MCP server: HTTP, hashed tokens + scopes, audit, Origin check, WRITE confirmation
+│   ├── main.py            #   the agent as 'support' or 'analyst' (--as), --chat, --list
+│   ├── run_server.py      #   starts the HTTP server (http://127.0.0.1:8765/mcp, /health); fails closed
+│   ├── policies/
+│   ├── shop_server/
+│   │   ├── shop_data.py                   # logic, incl. cancel_order / request_return (idempotent)
+│   │   ├── access.py                      # TokenTable: sha256 hashes, expiry, scopes per client
+│   │   ├── make_token.py                  # make / rotate / revoke a client token (prints it once)
+│   │   ├── audit.py                       # AuditMiddleware: one JSON line per tool call, names not values
+│   │   ├── server.py                      # tools; WRITE tools ask the human (elicitation)
+│   │   └── http_app.py                    # /health, 401, Host/Origin check, 64 KiB body limit
+│   ├── mcp_client/
+│   │   └── toolbox.py                     # McpToolbox over HTTP: token, confirm(), clear errors
+│   ├── agent/                             # McpToolAgent, unchanged from example 11
 │   └── tests/
-│       └── test_remote_mcp.py             # 10 tests against a real server, no Ollama needed
+│       ├── test_remote_mcp.py             # 11 tests against a real server
+│       └── test_security.py               # 31 tests: tokens, make_token, audit, health, Origin/Host, limits
 ├── example_13/            # Evaluation (golden set, checks, baseline) + observability (traces)
     ├── main.py            #   run the eval, --repeat, --compare, --show-trace, --ask
     ├── observability/
@@ -504,10 +507,11 @@ python3 -m pytest -q         # 11 tests, no Ollama needed
 ```
 
 ```bash
-cd example_12                # needs SHOP_SUPPORT_TOKEN and SHOP_ANALYST_TOKEN in .env
+cd example_12
+python3 -m shop_server.make_token --client support_bot --preset support   # token -> SHOP_SUPPORT_TOKEN in .env
 python3 run_server.py        # terminal 1: the server
-python3 main.py              # terminal 2: the agent ('support' role); --as analyst, --chat, --list
-python3 -m pytest -q         # 10 tests, they start their own server
+python3 main.py              # terminal 2: the agent ('support' token); --as analyst, --chat, --list
+python3 -m pytest -q         # 42 tests, they start their own server
 ```
 
 ```bash
@@ -1750,15 +1754,22 @@ is `MCPServer` (`from mcp.server.mcpserver import MCPServer`).
 ## Example 12: Remote MCP Server with Auth and Confirmation
 
 **Goal:** take the example 11 server and make it a real **network service**:
-HTTP transport, a token per caller, roles with permissions, and **WRITE** tools
+HTTP transport, a token per client with its own scopes, and **WRITE** tools
 that change data only after a **human** confirms.
+
+> **Updated with chapter 13 ("secure_http").** The server now stores only
+> **SHA-256 hashes** of tokens, every token **expires**, scopes belong to each
+> **client**, an **audit middleware** logs every tool call, the **Host / Origin**
+> check is always on, `/health` answers without a token, and the server
+> **refuses to start open**. See [Hardening](#hardening-chapter-13) below.
 
 ```
 terminal 1: run_server.py                                 terminal 2: main.py
 ┌──────────────────────────────────────────────┐          ┌────────────────────────────────────┐
-│ BearerTokenMiddleware  (401 without token)   │ ◄─HTTP─► │ McpToolbox (token, confirm=human)  │
+│ SecureFront  /health, 401 without token      │ ◄─HTTP─► │ McpToolbox (token, confirm=human)  │
 │   └─ MCPServer "shopeasy"  /mcp               │          │   └─ McpToolAgent (same as ex. 11) │
-│        every tool: require_permission(role)  │          └────────────────────────────────────┘
+│        Host/Origin check, AuditMiddleware    │          └────────────────────────────────────┘
+│        every tool: require_scope(scope)      │
 │        WRITE tools: Elicit("Cancel X?") ─────┼──► question shown to the PERSON: yes / no
 └──────────────────────────────────────────────┘
 ```
@@ -1769,10 +1780,10 @@ terminal 1: run_server.py                                 terminal 2: main.py
 |---|---|
 | stdio: the client starts the server, same computer | **streamable-http**: the server runs on its own; clients connect by URL |
 | anyone who can start it may use it | **bearer token** per caller, checked on every HTTP request |
-| one kind of caller | **roles**: `support` (orders read + write) and `analyst` (sales) |
+| one kind of caller | **scopes** per client: e.g. `support_bot` (orders read + write), `analyst_bot` (sales) |
 | read-only tools | + `cancel_order`, `request_return` (WRITE, idempotent) |
 | - | the **server** asks the human to confirm every write (MCP elicitation) |
-| - | audit log line for every write |
+| - | audit: one JSON line for every tool call, plus a business line for every write |
 
 The agent (`agent/mcp_agent.py`) is **unchanged**. It does not know that the server
 is now remote, needs a token, or asks questions.
@@ -1780,18 +1791,18 @@ is now remote, needs a token, or asks questions.
 ### Authentication and authorization
 
 ```
-SHOP_SUPPORT_TOKEN ──► role "support" ──► orders:read, orders:write, policies:read
-SHOP_ANALYST_TOKEN ──► role "analyst" ──► sales:read, policies:read
+server_tokens.json (server, git-ignored)            client .env
+sha256(token A) ─► support_bot  orders:read, orders:write, policies:read   SHOP_SUPPORT_TOKEN=<token A>
+sha256(token B) ─► analyst_bot  sales:read, policies:read                  SHOP_ANALYST_TOKEN=<token B>
 ```
 
-- **Authentication (who are you?):** `BearerTokenMiddleware` in `http_app.py`.
-  A wrong or missing token gets **HTTP 401** before MCP sees the request.
-  Tokens are compared in constant time (`hmac.compare_digest`).
+- **Authentication (who are you?):** `SecureFront` in `http_app.py`. A missing,
+  wrong or **expired** token gets **HTTP 401** before MCP sees the request.
 - **Authorization (may you do this?):** every tool starts with
-  `require_permission(...)`. The analyst token can see `cancel_order` in the
-  list but gets `permission denied` when calling it.
-- The server **refuses to start** if a token is missing, shorter than 16
-  characters, or shared by both roles.
+  `require_scope(...)`. The analyst token can see `cancel_order` in the
+  list but gets `permission denied: client 'analyst_bot' has no 'orders:write' scope`.
+- Both checks use the same `TokenTable`: hash the presented token, compare with
+  **every** entry in constant time (`hmac.compare_digest`, no early exit), then check the expiry.
 
 ### Human confirmation with MCP elicitation
 
@@ -1835,29 +1846,69 @@ You   : Cancel ORD-100001 please.
    [mcp] cancel_order({'order_id': 'ORD-100001'}) -> ERROR: ORD-100001 is already shipped; it cannot be cancelled. ...
 
 You   : What were our total sales in the last 30 days?
-   [mcp] sales_summary({'days': 30}) -> ERROR: permission denied: the 'support' role may not do this (sales:read is needed)
+   [mcp] sales_summary({'days': 30}) -> ERROR: permission denied: client 'support_bot' has no 'sales:read' scope
 ```
 
 And in the server's terminal (the audit log):
 
 ```
-shopeasy.audit cancel_order ORD-100005 DONE (role=support): ORD-100005 (Steel water bottle) is now cancelled. ...
-shopeasy.audit request_return ORD-100002 NOT confirmed (role=support)
+shopeasy.audit cancel_order ORD-100005 DONE (client=support_bot): ORD-100005 (Steel water bottle) is now cancelled. ...
+shopeasy.audit {"event": "tool_call", "client_id": "support_bot", "tool": "cancel_order", "argument_names": ["order_id"], "outcome": "ok", "ms": 2310.4}
+shopeasy.audit {"event": "tool_call", "client_id": "support_bot", "tool": "sales_summary", "argument_names": ["days"], "outcome": "tool_error", "ms": 1.2}
 ```
+
+### Hardening (chapter 13)
+
+| Before | Now | Why |
+|---|---|---|
+| raw tokens in the server's `.env` | `server_tokens.json` holds **SHA-256 hashes** only | a leaked config or backup gives no usable token |
+| a token per **role** | a token per **client**, with its own scopes | you can see *which* bot did it, and revoke one bot alone |
+| tokens never expire | `expires_at` on every token (1-365 days); endless tokens are refused | a stolen token stops working on its own |
+| 16 characters minimum | 32 (`make_token` makes 43: 256 random bits) | guessing is hopeless |
+| audit lines inside two WRITE tools | **`AuditMiddleware`** (MCP server middleware): every `tools/call` | a new tool cannot forget to be logged |
+| Host/Origin check on only for a local bind | always on, with `SHOP_ALLOWED_HOSTS` / `SHOP_ALLOWED_ORIGINS` | the MCP spec says servers MUST check Origin (DNS rebinding) |
+| 4 MiB request body | 64 KiB | a tool call is a few hundred bytes |
+| - | `GET /health` → `{"status": "ok"}` without a token | load balancers and Docker health checks; it reveals nothing |
+| starts with a bad config? | refuses: no table, bad JSON, raw tokens as keys, unknown scopes, public bind without `SHOP_ALLOWED_HOSTS` | fail **closed**, never open |
+
+What the audit line holds: who (`client_id`), which tool, the argument
+**names**, the outcome, the time. Never argument **values** (a return reason can
+contain a phone number), never the token or its hash.
+
+Why SHA-256 and not bcrypt? bcrypt is slow on purpose, because people choose
+short passwords. These tokens are 256 random bits: a fast hash is safe, and every
+request can be checked in microseconds.
+
+Why does the Origin check matter on `127.0.0.1`? A web page open in your browser
+can send requests to `http://127.0.0.1:8765`. The browser adds its `Origin`
+header; the server answers **403** for any origin that is not allowed.
+Scripts and agents send no `Origin`, so they are not affected.
 
 ### Setup
 
-Add two tokens to `.env` (make each one with
-`python3 -c "import secrets; print(secrets.token_urlsafe(24))"`):
+Make one token per client. Each command prints the token **once** and stores
+only its hash in `server_tokens.json`:
+
+```bash
+cd example_12
+python3 -m shop_server.make_token --client support_bot --preset support
+python3 -m shop_server.make_token --client analyst_bot --preset analyst --days 30
+python3 -m shop_server.make_token --client support_bot --preset support   # again = ROTATE (old token stops working)
+python3 -m shop_server.make_token --revoke analyst_bot                    # REVOKE
+```
+
+Put the printed tokens into the **client's** `.env` (copy `.env_sample`):
 
 ```
-SHOP_SUPPORT_TOKEN=<secret 1>
-SHOP_ANALYST_TOKEN=<secret 2>
+SHOP_SUPPORT_TOKEN=<token printed for support_bot>
+SHOP_ANALYST_TOKEN=<token printed for analyst_bot>
 # optional, this is the default:
 SHOP_MCP_URL=http://127.0.0.1:8765/mcp
 ```
 
-Put the variable **names** (not the secrets) into `.env_sample`.
+Here client and server share one folder, so `.env` and `server_tokens.json` sit
+side by side. On real machines, the server has only `server_tokens.json`, and
+each client has only its own token. Both files are in `.gitignore`.
 
 ### Run it
 
@@ -1868,7 +1919,8 @@ python3 main.py --list             # terminal 2
 python3 main.py                    # 5 requests as 'support' (answer the yes/no questions)
 python3 main.py --as analyst       # the same requests as 'analyst'
 python3 main.py --chat
-python3 -m pytest -q               # 10 tests; they start their own server
+curl http://127.0.0.1:8765/health  # {"status":"ok"}, no token needed
+python3 -m pytest -q               # 42 tests; they start their own server
 ```
 
 Restarting the server resets the data (it is in memory).
@@ -1876,9 +1928,12 @@ Restarting the server resets the data (it is in memory).
 ### Before putting a server like this on a network
 
 - Keep `--host 127.0.0.1` unless other machines must connect. If they must,
-  put **HTTPS** in front (nginx, Caddy). A token sent over plain `http://` can be read.
-- For many users, use **OAuth** instead of shared tokens (the MCP SDK supports it).
-- Write the audit log to a file or a database, not only to the terminal.
+  set `SHOP_ALLOWED_HOSTS` (the server will not start without it) and put
+  **HTTPS** in front (nginx, Caddy). A token sent over plain `http://` can be read.
+- Hashed service tokens fit **machines** (bots, scheduled jobs). For **people**,
+  use **OAuth**: the MCP SDK's `TokenVerifier` + `AuthSettings` check tokens from
+  an authorization server. The scopes, audit, Origin check and confirmation stay the same.
+- Send the audit lines to a file or a log system, not only to the terminal.
 - Store data in a real database with transactions; the in-memory dict is for the demo.
 
 ---
@@ -3109,7 +3164,11 @@ the new tool automatically, because all agents share one registry.
 | Errors never reach the user raw | `SupportService` in `example_15` | Friendly reply; details and stack traces only in the log |
 | Improvements are confirmed on held-out cases | `example_14` | Tune on the dev split; a winner must also beat the baseline on the test split |
 | Changes are measured before they ship | `example_13` | Golden set + `--compare` against a baseline; exit code 1 on a regression |
-| Every caller has a token and a role | `access.py` in `example_12` | No token: HTTP 401. Wrong role: `permission denied` inside the tool |
+| Every client has its own expiring token and scopes | `access.py` in `example_12` | No / expired token: HTTP 401. Missing scope: `permission denied` inside the tool |
+| The server keeps only token hashes | `make_token.py` in `example_12` | A leaked config holds no usable token; the token is printed once, to the client |
+| Every tool call is audited in one place | `audit.py` in `example_12` | MCP middleware: who, which tool, argument names, outcome; never values or tokens |
+| The server refuses to start open | `run_server.py` in `example_12` | No token table, bad table, or public bind without `SHOP_ALLOWED_HOSTS`: it exits |
+| Browsers cannot call the local server | `http_app.py` in `example_12` | Host and Origin are always checked: 421 / 403 (DNS rebinding) |
 | Text from outside never gives orders | `provenance.py`, `taint.py` in `example_18` | After an attachment or a review is read, a WRITE tool needs a person, whatever the model says |
 | Approval fails safe | `DenyAllApprover` in `example_18` | No approver wired in means "no", never "yes" |
 | Files named by the model stay in one folder | `safe_files.py` in `example_18` | `../.env`, absolute paths and symlinks out of the folder are refused |
@@ -3143,8 +3202,10 @@ the new tool automatically, because all agents share one registry.
 | Answers in English to a Hinglish question | Small models ignore "same language" rules | Use a larger model, or state the language rule more explicitly |
 | `No module named 'mcp.server.fastmcp'` (example 11) | Code written for MCP SDK 1.x | Example 11 uses 2.x: `pip install "mcp>=2.3"`; the class is `MCPServer` |
 | `MCPError: Connection closed` (example 11) | The server crashed or printed to stdout | Run `python3 run_server.py` alone to see its error; never `print()` in the server |
-| `Cannot start: SHOP_SUPPORT_TOKEN must be set ...` (example 12) | Tokens missing or shorter than 16 characters | Add both tokens to `.env` (see Example 12 Setup) |
-| `refused the token (401)` (example 12) | The client's token does not match the server's | Same `.env` for both; restart the server after changing it |
+| `Cannot start: server_tokens.json not found` (example 12) | No token made yet | `python3 -m shop_server.make_token --client support_bot --preset support` |
+| `Cannot start: --host 0.0.0.0 is reachable ...` (example 12) | Public bind without a Host allow-list | Set `SHOP_ALLOWED_HOSTS` in the server's `.env` |
+| `refused the token (401)` (example 12) | Token wrong, expired or revoked, or made for another table | Make a new one with `make_token`, put it in `.env`, restart the server |
+| `403 Invalid Origin header` (example 12) | A browser page calls the server from an origin not allowed | Add that origin to `SHOP_ALLOWED_ORIGINS` (only if you trust it) |
 | `no server at http://127.0.0.1:8765/mcp` (example 12) | The server is not running | `python3 run_server.py` in another terminal |
 | Example 13 pass rate changes between runs | LLM output varies, even at temperature 0 | Use `--repeat 3`; treat flaky cases as failures to fix |
 | `--compare` says "No baseline yet" (example 13) | No reference saved | Run once with `--save-baseline` |
@@ -3182,7 +3243,7 @@ the new tool automatically, because all agents share one registry.
 | 09 | Planner–Executor Agent | upfront planning, re-planning on failure | done |
 | 10 | Multi-Agent Supervisor | delegating work to specialist agents | done |
 | 11 | MCP Server + Client | exposing tools through the Model Context Protocol | done |
-| 12 | Remote MCP Server with Auth and Confirmation | HTTP transport, tokens and roles, human confirmation via elicitation | done |
+| 12 | Remote MCP Server with Auth and Confirmation | HTTP transport, hashed tokens with scopes and expiry, audit middleware, Origin check, human confirmation via elicitation | done |
 | 13 | Agent Evaluation and Observability | golden set, checks, LLM judge, traces, baseline regressions | done |
 | 14 | Improving the Agent with Experiments | prompt and tool-description variants, error analysis, dev/test split | done |
 | 15 | Production-Ready Agent | retries with backoff, timeouts, fallback model, response caching, cost/latency budget, circuit breaker | done |

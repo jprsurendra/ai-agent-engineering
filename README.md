@@ -35,6 +35,7 @@ No API keys, no cloud, no GPU required.
 - [Example 16: Agent as a Web API](#example-16-agent-as-a-web-api)
 - [Example 17: Long-Term Memory](#example-17-long-term-memory)
 - [Example 22: Advanced RAG](#example-22-advanced-rag)
+- [Example 23: Multi-Agent Collaboration Patterns](#example-23-multi-agent-collaboration-patterns)
 - [How to Add Your Own Tool](#how-to-add-your-own-tool)
 - [Safety Rules Used in Every Example](#safety-rules-used-in-every-example)
 - [Troubleshooting](#troubleshooting)
@@ -308,22 +309,36 @@ ai-agents/
 │       ├── memory_fakes.py                # one fake model in three roles: agent, extractor, summarizer
 │       ├── test_memory.py                 # 31 tests: pii, store, extractor, summarizer, recall
 │       └── test_memory_api.py             # 14 tests: restart, isolation, forget me, summary, failures
-└── example_22/            # Advanced RAG: hybrid BM25 + vectors (RRF), rewrite, rerank, checked citations, eval
-    ├── main.py            #   ask / --chat / --search / --eval [--offline] / --serve (MCP)
-    ├── help_center/       #   10 Markdown documents (policies, payments + PAY- codes, installation, ...)
-    ├── rag/
-    │   ├── documents.py, chunker.py       # sections kept; chunks never cross a heading or cut a sentence
-    │   ├── bm25.py                        # keyword ranking from scratch; codes like PAY-409 stay whole
-    │   ├── embedder.py, vector_index.py   # nomic-embed-text, numpy cosine, embedding cache per model
-    │   ├── hybrid.py                      # BM25 + vectors fused by Reciprocal Rank Fusion
-    │   ├── rewriter.py                    # follow-ups and Hinglish -> standalone English query
-    │   ├── reranker.py                    # one LLM call scores all candidates; drops unrelated ones
-    │   ├── answer.py                      # [S1] citations checked by code, NOT_FOUND
-    │   ├── pipeline.py                    # rewrite -> retrieve -> rerank -> answer
-    │   └── evaluation.py                  # hit@1, hit@3, MRR, context words, not-found
-    ├── rag_server.py      #   MCP tool search_help_center (read-only, no LLM)
-    ├── evals/golden.jsonl #   27 questions
-    └── tests/             #   40 tests, no Ollama needed
+├── example_22/            # Advanced RAG: hybrid BM25 + vectors (RRF), rewrite, rerank, checked citations, eval
+│   ├── main.py            #   ask / --chat / --search / --eval [--offline] / --serve (MCP)
+│   ├── help_center/       #   10 Markdown documents (policies, payments + PAY- codes, installation, ...)
+│   ├── rag/
+│   │   ├── documents.py, chunker.py       # sections kept; chunks never cross a heading or cut a sentence
+│   │   ├── bm25.py                        # keyword ranking from scratch; codes like PAY-409 stay whole
+│   │   ├── embedder.py, vector_index.py   # nomic-embed-text, numpy cosine, embedding cache per model
+│   │   ├── hybrid.py                      # BM25 + vectors fused by Reciprocal Rank Fusion
+│   │   ├── rewriter.py                    # follow-ups and Hinglish -> standalone English query
+│   │   ├── reranker.py                    # one LLM call scores all candidates; drops unrelated ones
+│   │   ├── answer.py                      # [S1] citations checked by code, NOT_FOUND
+│   │   ├── pipeline.py                    # rewrite -> retrieve -> rerank -> answer
+│   │   └── evaluation.py                  # hit@1, hit@3, MRR, context words, not-found
+│   ├── rag_server.py      #   MCP tool search_help_center (read-only, no LLM)
+│   ├── evals/golden.jsonl #   27 questions
+│   └── tests/             #   40 tests, no Ollama needed
+└── example_23/            # Collaboration patterns: handoff, writer-reviewer (critic), debate; vs example 10
+    ├── main.py            #   sample requests, --pattern, --message, --compare [--offline]
+    ├── policies/          #   the five ShopEasy policies (as in example 10)
+    ├── patterns/
+    │   ├── contracts.py                   # Draft, Critique, Handoff, Argument, Verdict, TeamResult (Pydantic)
+    │   ├── policy_checks.py               # code checks: numbers vs policy, promises, contact details, sources
+    │   ├── writer_reviewer.py             # writer + critic loop: checks first, rounds, no-progress stop
+    │   ├── handoff.py                     # triage -> returns / orders: allowed targets, no ping-pong, limit
+    │   ├── debate.py                      # two advocates + judge; exceptions go to a person
+    │   └── supervisor.py                  # example 10's design on the same agents, for the comparison
+    ├── evaluation/
+    │   ├── cases.jsonl                    # 7 requests with hidden expectations
+    │   └── compare.py                     # correct / false approval / escalated / LLM calls per pattern
+    └── tests/             #   66 tests, no Ollama needed
 ```
 
 There are two ways to read this repository:
@@ -2693,6 +2708,160 @@ python3 -m pytest -q                          # 40 tests, no Ollama needed
 
 ---
 
+## Example 23: Multi-Agent Collaboration Patterns
+
+**Goal:** compare four ways for agents to work together on the **same** job, the
+ShopEasy customer reply desk, and measure which one sends wrong answers to
+customers. Example 10 built one pattern (a supervisor). This example adds three
+more and puts all four side by side on the same agents, policies and checks.
+
+```
+supervisor       (ex. 10)  route -> each specialist answers once -> combine         stays in charge
+handoff                    triage -> gives the conversation to returns / orders    the specialist answers
+writer-reviewer            writer drafts -> critic checks -> writer fixes ...      until approved, or a person
+debate                     customer side vs policy side, 2 rounds -> judge          for decisions; exceptions -> a person
+```
+
+> Examples 18-21 are still planned. Example 23 is self-contained like every example.
+
+### The contracts
+
+Agents talk only through Pydantic messages (`patterns/contracts.py`):
+
+| Message | From → to | Contains |
+|---|---|---|
+| `Draft` | writer → critic | the reply **and** the policy sections it is based on |
+| `Critique` | critic → writer | `approve` / `revise` and issues, each `blocker` or `minor` |
+| `Handoff` | agent → agent | the target agent and a note for it |
+| `Argument` | advocate → judge | up to 4 points and the sections they rest on |
+| `Verdict` | judge → desk | `follow_policy` (with a reply) or `recommend_exception` (a person decides) |
+| `TeamResult` | every pattern → you | status, the reply the customer sees, LLM calls, why it stopped |
+
+### Code checks first
+
+A critic that is only a second LLM call shares the writer's blind spots.
+`patterns/policy_checks.py` checks every reply **before** any LLM judges it, in
+every pattern:
+
+| Check | Catches |
+|---|---|
+| `unsupported_number` | "within **15 days**", "**Rs. 500**", "**3 working days**": a number with a unit that is in no policy and not in the order facts |
+| `overpromise` | "guarantee", "immediately", "today itself" |
+| `contact_details` | the customer's phone or email repeated back |
+| `no_source` / `unknown_source` | no policy section cited, or one that does not exist |
+| `too_long` (minor) | more than 110 words |
+
+What code **cannot** check: "You can return the innerwear within 10 days". Every
+number is real; the statement is wrong (innerwear cannot be returned). Only a
+critic that reads the policy catches that.
+
+### Writer-reviewer: the critic loop
+
+```
+round 1  writer: "within 15 days"      critic: code -> unsupported_number (no LLM call)
+round 2  writer fixes it               critic: code passes -> LLM critic -> approve      3 LLM calls
+```
+
+* "approve" plus a blocker counts as "revise": the model cannot overrule a failed check.
+* At most 3 rounds; the **same blockers twice** stops early ("no progress").
+* If nothing is approved, the customer gets a "our team will reply" message,
+  **never the last draft**.
+
+### Handoff: give the conversation away
+
+Triage hands the conversation to `returns` or `orders`, and that agent answers
+the customer directly (usually 2 LLM calls). Code enforces the rules:
+
+* each agent may hand over only to the agents in its list;
+* **no ping-pong**: never back to an agent that already had the conversation;
+* at most 2 handoffs;
+* **least privilege**: each agent sees, and may cite, only its own policy documents;
+* every reply passes the code checks before the customer sees it.
+
+Its weakness: "I paid cash on **delivery**. When will I get my refund?" routed by
+the word "delivery" goes to `orders`, which answers about delivery times. Every
+number in that answer is real policy, so the checks pass. **Code cannot check
+relevance**; the evaluation below catches it.
+
+### Debate: for decisions, not questions
+
+"My shoes arrived 12 days ago but I was in hospital." The policy says 10 days. A
+customer advocate and a policy advocate answer each other for two rounds, then a
+judge decides and must say which side the decision rests on. The judge can only
+**recommend** an exception: the customer gets a holding reply, and a person gets
+both sides. The agents may ask; the application decides (as in example 05).
+Debate is the most expensive pattern (5 LLM calls), so it runs only on decisions.
+
+### Measure, do not guess: `--compare`
+
+`evaluation/cases.jsonl` has 7 requests (5 questions, 2 decisions) with hidden
+expectations: the right status, phrases one of which must appear, phrases that
+must not. A **false approval** is a reply that reached the customer and is wrong.
+
+```
+$ python3 main.py --compare --offline
+scenario        pattern           cases  correct  false appr.  escalated  calls
+-------------------------------------------------------------------------------
+offline         supervisor            7     2/7          2/7        3/7     3.0
+offline         handoff               7     2/7          2/7        3/7     2.0
+offline         writer_reviewer       7     6/7          1/7        0/7     2.7
+offline         debate                2     2/2          0/2        0/2     5.0
+
+false approvals:
+  offline / supervisor / R3: missing one of ['cannot be returned', "can't be returned"]
+  offline / supervisor / D1: status approved, expected needs_human
+  offline / handoff / R3: missing one of ['cannot be returned', "can't be returned"]
+  offline / handoff / D1: status approved, expected needs_human
+  offline / writer_reviewer / D1: status approved, expected needs_human
+```
+
+In the offline run, every agent that answers once answers like the writer's
+**first** draft (the same model makes the same mistakes), so the comparison is
+fair. What it shows:
+
+* **Answer once** (supervisor, handoff): code checks turn invented numbers and
+  promises into escalations (safe, but a person must reply), and the judgment
+  mistake about innerwear reaches the customer.
+* **Writer-reviewer** fixes all four question drafts, for under one extra call
+  on average.
+* Only **debate** turns the hospital case into a decision for a person.
+* Injected faults hurt only the pattern that depends on them: a keyword-only
+  router breaks the supervisor and the handoff, not the critic loop; a lenient
+  critic breaks the critic loop, not the others (see `tests/test_compare.py`).
+
+The offline numbers test the **wiring** and show how each pattern reacts to a
+fault. With your model (`--compare`), run many more cases before trusting a rate.
+
+### When to use which
+
+| Situation | Pattern |
+|---|---|
+| One message, several unrelated parts ("where is my order, and how do coins work?") | supervisor |
+| One area per request, speed matters | handoff (plus the code checks) |
+| A wrong answer is expensive | writer-reviewer |
+| A judgment call with two fair answers | debate, ending with a person |
+| A simple question one agent answers well | **no team at all**: one agent + the code checks |
+
+### Setup and run
+
+```
+# .env
+BASE_URL=http://localhost:11434/v1
+API_KEY=ollama
+MODEL=qwen3:8b
+```
+
+```bash
+cd example_23
+python3 main.py --compare --offline            # no Ollama needed
+python3 main.py --compare                      # the same comparison with your model
+python3 main.py                                # 3 sample requests through every pattern
+python3 main.py --pattern handoff --message "Where is my order? It shipped 6 days ago."
+python3 -m pytest -q                           # 66 tests, no Ollama needed
+```
+
+---
+
 ## How to Add Your Own Tool
 
 1. Open `tools.py` in the example folder (in `example_04`: `tools/tools.py`).
@@ -2839,7 +3008,7 @@ the new tool automatically, because all agents share one registry.
 | 20 | Graph-Based Orchestration | nodes, edges, conditional routing, checkpoints: first by hand, then with LangGraph | planned |
 | 21 | Durable Human-in-the-Loop Workflow | approval queue, pause/resume, resume after a crash (SQLite state) | planned |
 | 22 | Advanced RAG | hybrid search (BM25 + vectors), reranking, query rewriting, retrieval eval (recall@k) | done |
-| 23 | Multi-Agent Collaboration Patterns | handoffs, writer-reviewer (critic), debate; compared with example 10's supervisor | planned |
+| 23 | Multi-Agent Collaboration Patterns | handoffs, writer-reviewer (critic), debate; compared with example 10's supervisor | done |
 | 24 | Code-Executing Data Agent | an agent that writes and runs pandas code in a sandbox, resource limits, result validation | planned |
 | 25 | Deployment | Docker Compose (Ollama + MCP server + agent API), config, health checks, structured logs, OpenTelemetry | planned |
 | 26 | Capstone: ShopEasy AI Support Platform | everything from 01-25 in one system: API, MCP tools, memory, guardrails, eval, deployment | planned |

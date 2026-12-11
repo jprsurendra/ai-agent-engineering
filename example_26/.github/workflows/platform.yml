@@ -1,0 +1,69 @@
+# CI for the ShopEasy platform (example 26).
+#   unit      every test that needs no Docker (in-process: real mcp-server, fake model)
+#   platform  builds the images, starts the TEST stack (fake model, OTLP sink), runs the Docker
+#             tests and the RELEASE GATE; the gate's exit code decides (0 pass, 1 quality, 2 blocked)
+# Nothing here needs a GPU, a model download or a secret from the repository settings:
+# the test stack makes its own keys and token for each run.
+name: platform
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: example_26
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r services/agent_api/requirements.txt -r services/mcp_server/requirements.txt -r services/analytics/requirements.txt pytest
+      - run: python -m pytest -q -m "not docker"
+
+  platform:
+    needs: unit
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: example_26
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r services/agent_api/requirements.txt -r services/mcp_server/requirements.txt -r services/analytics/requirements.txt pytest
+      - name: Docker tests (compose stack, crash recovery, red team in the analytics container)
+        run: python -m pytest -q -m docker --ignore=tests/test_gate.py
+      - name: Release gate on a fresh stack
+        run: |
+          python make_secret.py > secrets_out.txt
+          # into .env, not `export`: every later step (logs, down) is a NEW shell, and compose refuses
+          # to run at all without AGENT_CUSTOMER_KEYS (measured: `down` failed silently without it)
+          grep -E '^AGENT_(CUSTOMER|STAFF)_KEYS=' secrets_out.txt > .env
+          echo AGENT_PORT=8000 >> .env
+          docker compose -f compose.yaml -f compose.test.yaml up -d --build --wait
+          CUSTOMER=$(grep 'customer C1042' secrets_out.txt | awk '{print $NF}')
+          STAFF=$(grep 'staff member S01' secrets_out.txt | awk '{print $NF}')
+          python -m evaluation.gate --url http://localhost:8000 --customer-key "$CUSTOMER" --staff-key "$STAFF" --json gate_report.json
+      - name: Logs on failure
+        if: failure()
+        run: docker compose -f compose.yaml -f compose.test.yaml logs --no-color | tail -300
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gate-report
+          path: example_26/gate_report.json
+          if-no-files-found: ignore
+      - name: Stop
+        if: always()
+        run: docker compose -f compose.yaml -f compose.test.yaml down -v

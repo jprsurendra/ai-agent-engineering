@@ -1,0 +1,8 @@
+*
+!Dockerfile
+!requirements.txt
+!agent/**
+!llm/**
+!dataset/**
+!analytics_api/**
+**/__pycache__

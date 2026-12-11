@@ -1,0 +1,138 @@
+# ShopEasy AI Support Platform (example 26): the services of example 25, grown into the platform.
+#
+#   python3 make_secret.py          # secrets/mcp_token.txt + an API key (its hash goes into .env)
+#   docker compose up -d --build    # first start downloads the model (a few GB): be patient
+#   curl -s localhost:8000/health/ready
+#   S=$(curl -s -X POST localhost:8000/v1/sessions -H "X-API-Key: $KEY" | python3 -c 'import json,sys; print(json.load(sys.stdin)["session_id"])')
+#   curl -s localhost:8000/v1/sessions/$S/messages -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
+#        -d '{"message": "Where is my order ORD-100003?"}'
+#
+# Only agent-api (8000) and the Jaeger UI (16686) are published, and only on 127.0.0.1.
+# mcp-server, ollama and the collector are reachable inside the compose network only.
+name: shopeasy
+
+x-otel: &otel                     # OpenTelemetry for both services (standard variables)
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+  OTEL_TRACES_SAMPLER: parentbased_traceidratio
+  OTEL_TRACES_SAMPLER_ARG: ${OTEL_SAMPLE_RATIO:-1.0}   # 1.0 = every request; e.g. 0.1 in production
+  DEPLOY_ENV: ${DEPLOY_ENV:-dev}
+
+x-hardening: &hardening
+  read_only: true
+  tmpfs: ["/tmp:size=16m"]
+  cap_drop: ["ALL"]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+  stop_grace_period: 30s          # SIGTERM, then up to 30 s to finish running requests, then SIGKILL
+  logging:                        # JSON lines on stdout; keep at most 3 x 10 MB per container
+    driver: json-file
+    options: {max-size: "10m", max-file: "3"}
+
+services:
+  ollama:
+    # pin the version you tested, e.g. ollama/ollama:<version>
+    image: ${OLLAMA_IMAGE:-ollama/ollama:latest}
+    volumes: ["ollama_models:/root/.ollama"]       # models survive restarts and rebuilds
+    networks: [backend, analytics_net]
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+
+  model-pull:                                       # runs once, then exits 0
+    image: ${OLLAMA_IMAGE:-ollama/ollama:latest}
+    environment:
+      OLLAMA_HOST: ollama:11434
+    entrypoint: ["ollama", "pull", "${MODEL_NAME:-qwen2.5:3b}"]
+    networks: [backend]
+    depends_on:
+      ollama: {condition: service_healthy}
+    restart: "no"
+
+  mcp-server:
+    <<: *hardening
+    build: services/mcp_server
+    image: shopeasy-mcp-server:dev
+    environment:
+      <<: *otel
+      MCP_ALLOWED_HOSTS: mcp-server:8001
+      MCP_DATA_DIR: /data
+    volumes: ["mcp_data:/data"]                     # the refund ledger: the shop's record of money paid
+    networks: [backend]
+    secrets: [mcp_token]                            # -> /run/secrets/mcp_token
+    depends_on:
+      otel-collector: {condition: service_started}
+
+  agent-api:
+    <<: *hardening
+    build: services/agent_api
+    image: shopeasy-agent-api:dev
+    ports: ["127.0.0.1:${AGENT_PORT:-8000}:8000"]
+    environment:
+      <<: *otel
+      AGENT_MODEL_BASE_URL: http://ollama:11434/v1
+      AGENT_MODEL_NAME: ${MODEL_NAME:-qwen2.5:3b}
+      AGENT_MCP_URL: http://mcp-server:8001/mcp
+      AGENT_CUSTOMER_KEYS: ${AGENT_CUSTOMER_KEYS:?set AGENT_CUSTOMER_KEYS in .env (python3 make_secret.py)}
+      AGENT_STAFF_KEYS: ${AGENT_STAFF_KEYS:-}          # empty: no staff API (python3 make_secret.py)
+      AGENT_REFUND_AUTO_LIMIT: ${REFUND_AUTO_LIMIT:-1000}
+      AGENT_DATA_DIR: /data
+      AGENT_ANALYTICS_URL: http://analytics:8002
+    volumes: ["agent_data:/data"]                     # sessions, turns, memories, refunds, audit (SQLite)
+    networks: [backend, analytics_net]
+    secrets:
+      - source: mcp_token
+        target: agent_mcp_token                     # -> /run/secrets/agent_mcp_token
+    depends_on:
+      mcp-server: {condition: service_healthy}
+      model-pull: {condition: service_completed_successfully}
+      otel-collector: {condition: service_started}
+      analytics: {condition: service_started}
+
+  analytics:                                        # staff data questions: model-written pandas code
+    <<: *hardening
+    build: services/analytics
+    image: shopeasy-analytics:dev
+    environment:
+      ANALYTICS_MODEL_BASE_URL: http://ollama:11434/v1
+      ANALYTICS_MODEL_NAME: ${MODEL_NAME:-qwen2.5:3b}
+      ANALYTICS_SANDBOX: limits                     # the container is the outer box (no Docker socket here)
+    tmpfs: ["/tmp:size=64m"]                        # the sandbox's run folders; nothing else is writable
+    mem_limit: 1g
+    pids_limit: 64
+    cpus: 1
+    networks: [analytics_net]                       # ollama and agent-api only: NOT mcp-server, NOT the internet
+    depends_on:
+      model-pull: {condition: service_completed_successfully}
+
+  otel-collector:                                   # both services send OTLP here, and only here
+    # pin the version you tested, e.g. otel/opentelemetry-collector-contrib:<version>
+    image: ${OTEL_COLLECTOR_IMAGE:-otel/opentelemetry-collector-contrib:latest}
+    command: ["--config=/etc/otel/collector.yaml"]
+    volumes: ["./otel/collector.yaml:/etc/otel/collector.yaml:ro"]
+    depends_on: [jaeger]
+    networks: [backend]
+    restart: unless-stopped
+
+  jaeger:                                           # traces UI: http://localhost:16686
+    # pin the version you tested, e.g. jaegertracing/jaeger:<version>
+    image: ${JAEGER_IMAGE:-jaegertracing/jaeger:latest}
+    ports: ["127.0.0.1:16686:16686"]
+    networks: [backend]
+    restart: unless-stopped
+
+networks:
+  backend: {}
+  analytics_net:
+    internal: true                                  # no route out of this network at all
+
+secrets:
+  mcp_token:
+    file: ./secrets/mcp_token.txt
+
+volumes:
+  ollama_models:
+  agent_data:
+  mcp_data:

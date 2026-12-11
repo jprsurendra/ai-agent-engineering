@@ -42,6 +42,7 @@ No API keys, no cloud, no GPU required.
 - [Example 23: Multi-Agent Collaboration Patterns](#example-23-multi-agent-collaboration-patterns)
 - [Example 24: Code-Executing Data Agent](#example-24-code-executing-data-agent)
 - [Example 25: Deployment](#example-25-deployment)
+- [Example 26: Capstone: ShopEasy AI Support Platform](#example-26-capstone-shopeasy-ai-support-platform)
 - [How to Add Your Own Tool](#how-to-add-your-own-tool)
 - [Safety Rules Used in Every Example](#safety-rules-used-in-every-example)
 - [Troubleshooting](#troubleshooting)
@@ -404,17 +405,27 @@ ai-agents/
 │   ├── redteam/run.py     #   13 attacks x every available level
 │   ├── sandbox/Dockerfile #   python + pandas + numpy, user 65534
 │   └── tests/             #   81 tests (namespaces/docker skipped where not available), no Ollama needed
-└── example_25/            # Deployment: agent-api + mcp-server + ollama in compose; logs, drills, OpenTelemetry
-    ├── compose.yaml       #   ollama, model-pull, mcp-server, agent-api, otel-collector, jaeger; secrets; hardening
-    ├── compose.test.yaml  #   fake model + OTLP sink instead of ollama / collector (tests, CI)
-    ├── make_secret.py     #   secrets/mcp_token.txt and an API key (only its sha256 goes into .env)
+├── example_25/            # Deployment: agent-api + mcp-server + ollama in compose; logs, drills, OpenTelemetry
+│   ├── compose.yaml       #   ollama, model-pull, mcp-server, agent-api, otel-collector, jaeger; secrets; hardening
+│   ├── compose.test.yaml  #   fake model + OTLP sink instead of ollama / collector (tests, CI)
+│   ├── make_secret.py     #   secrets/mcp_token.txt and an API key (only its sha256 goes into .env)
+│   ├── services/
+│   │   ├── mcp_server/    #   stateless MCP streamable-http, token gate, Dockerfile (user 10001)
+│   │   └── agent_api/     #   FastAPI /v1/ask, live/ready, agent loop, GenAI spans and metrics, Dockerfile
+│   ├── otel/collector.yaml#   OTLP in; traces to Jaeger, metrics to the debug log
+│   ├── testing/           #   fake_llm (OpenAI-compatible, /control for drills), otel_sink
+│   ├── measure_tracing.py #   request time with tracing off / on / sampled
+│   └── tests/             #   61 tests: in-process, real compose stack, failure drills, traces from containers
+└── example_26/            # Capstone: the ShopEasy AI support platform (examples 11-25 joined, measured)
+    ├── compose.yaml       #   7 services, 2 networks (analytics_net is internal), 3 volumes, secrets as files
+    ├── compose.test.yaml  #   fake model (gullible, native tool calls) + OTLP sink, for tests and CI
     ├── services/
-    │   ├── mcp_server/    #   stateless MCP streamable-http, token gate, Dockerfile (user 10001)
-    │   └── agent_api/     #   FastAPI /v1/ask, live/ready, agent loop, GenAI spans and metrics, Dockerfile
-    ├── otel/collector.yaml#   OTLP in; traces to Jaeger, metrics to the debug log
-    ├── testing/           #   fake_llm (OpenAI-compatible, /control for drills), otel_sink
-    ├── measure_tracing.py #   request time with tracing off / on / sampled
-    └── tests/             #   61 tests: in-process, real compose stack, failure drills, traces from containers
+    │   ├── agent_api/     #   customer + staff API, sessions, memory, guards, refund graph, audit, recovery
+    │   ├── mcp_server/    #   customer-scoped tools, help center (BM25), refund policy + ledger (idempotency key)
+    │   └── analytics/     #   example 24's data agent in its own locked box (no secrets, no Docker socket)
+    ├── evaluation/        #   gate.py + cases.jsonl: the release gate (exit 0 / 1 / 2)
+    ├── .github/workflows/platform.yml   # CI: tests without Docker, then Docker tests + the gate
+    └── tests/             #   83 tests: in-process, real stack, real crash, red team in the box, the gate
 ```
 
 There are two ways to read this repository:
@@ -4282,6 +4293,251 @@ python3 -m pytest -q          # 61 passed (about 3 minutes; Docker tests skipped
 | `tests/test_drills.py` | 7 | the failure drills above, measured (`-s` prints the numbers) |
 | `tests/test_otel_compose.py` | 6 | traces and metrics from the real containers, graceful flush, hard-kill loss, no customer text |
 
+## Example 26: Capstone: ShopEasy AI Support Platform
+
+**Goal:** not a new idea, but the earlier ones **joined into one running platform**, and measured
+where joining them breaks. Two kinds of users, one system:
+
+- a **customer** chats: where is my order, what does PAY-409 mean, I want my money back;
+- **ShopEasy staff** approve refunds and ask questions about the data ("which category earned
+  the most?").
+
+```
+customer ─► agent-api ── input guard (18) ── session + memory (17) ── native tools (19) ─┐
+               │                                                                         ├─ MCP ─► mcp-server
+               │  "refund ORD-..." ─► refund graph (20) ─► approval queue (21) ◄── staff │   orders (customer-scoped)
+               │                          └─ pay once: idempotency key ─────────────────┘   help center, BM25 (22)
+               │                                                                              refund policy + LEDGER
+staff ─► agent-api /v1/staff ─► approvals, audit
+       └─► /v1/staff/analytics ─► analytics (24) in its own locked box (no secrets, internal network)
+everything: compose (25), JSON logs + request id, OpenTelemetry, release gate before every release
+```
+
+| Example | What it became here |
+|---|---|
+| 11, 12, 25 | mcp-server: customer-scoped order tools, the help center, refund policy and the payment ledger; token, stateless |
+| 17 | sessions with context; long-term memory only with consent; "forget me" |
+| 18 | input normalising (hidden characters refused), output guard (leaks, invented money, links, PII), fenced tool results |
+| 19 | native tool calling; a tool call written as text is not run, the model is asked again |
+| 20, 21 | a refund as a graph: policy in code, a person approves above the limit, paid once even after a crash |
+| 22 | help-center search (BM25) with `[source > section]` citations |
+| 24 | staff data questions: model-written pandas code, sandboxed, business-rule checks on the result |
+| 13, 14, 20 | the release gate: critical cases block a release (exit 2) |
+| 25 | compose, health, logs, traces; hardening; secrets as files |
+
+### Files
+
+| File | Contains |
+|---|---|
+| `services/agent_api/agent_api/app.py` | customer API (sessions, messages, memory, refunds), staff API (queue, open, decide, analytics) |
+| `services/agent_api/agent_api/agent.py` | the native-tool conversation loop, guards, GenAI spans and metrics |
+| `services/agent_api/agent_api/tools.py` | MCP client with `X-Customer-ID`; WRITE tools hidden from and refused for the model; local tools |
+| `services/agent_api/agent_api/refund_flow.py` | the refund graph (graphkit), `StaffDecision`, queue, audit lines, recovery |
+| `services/agent_api/agent_api/store.py` | SQLite: sessions, turns (redacted, `in_context`), memories, consents, refunds, views, append-only audit |
+| `services/agent_api/agent_api/guards/` | example 18's `input_guard`, `output_guard`, `pii` |
+| `services/agent_api/agent_api/graphkit/` | example 20's engine (+ `latest_by_status` for the queue and recovery) |
+| `services/mcp_server/mcp_server/app.py` | tools; the customer comes from the header, never from the model |
+| `services/mcp_server/mcp_server/refunds.py` | refund policy (code) and the ledger with a UNIQUE idempotency key |
+| `services/mcp_server/mcp_server/shop_data.py`, `bm25.py`, `help_center/` | orders, example 22's BM25 and documents |
+| `services/analytics/` | example 24's data agent behind `POST /v1/ask`; `analytics_api/` is the service |
+| `evaluation/gate.py`, `evaluation/cases.jsonl` | the release gate: 16 cases, 9 of them critical; exit 0 / 1 / 2 |
+| `.github/workflows/platform.yml` | CI: tests without Docker, then the Docker tests and the gate on a fresh stack |
+| `compose.yaml`, `compose.test.yaml` | 7 services, 2 networks, 3 volumes; the test file swaps in the fake model and an OTLP sink |
+| `testing/fake_llm/server.py` | an OpenAI-compatible fake with native tool calls, deliberately GULLIBLE, plus an analyst mode |
+
+### Part 1: the customer's path
+
+- **Sessions**: `POST /v1/sessions`, then messages in it. The last turns go to the model as
+  context ("and when will **that order** arrive?" is understood from the history). Turns are stored
+  **redacted** in a SQLite volume and survive a restart (tested on the real stack).
+- **Who is asking** is decided by agent-api: a customer's API key (only sha256 hashes are
+  configured) becomes `X-Customer-ID` on every MCP request, and the tools read the customer from
+  that header. **The model has no customer-id argument to fill in.** Someone else's order is
+  "not found"; someone else's session is `404`.
+- **Native tool calling** (example 19). A tool call written into the text is not executed; the model
+  is asked again (tested).
+- **Memory** (example 17) only after consent; a preference with personal data is refused;
+  withdrawing consent deletes the memories; "forget me" deletes memories, consent, sessions and
+  turns in one transaction.
+- **Guards** (example 18): hidden characters (bidi) → `422` with the reason; prompt or canary leaks
+  and invented rupee amounts are blocked; tool results are fenced. The fake model is deliberately
+  gullible, and an injection hidden **inside order data** was still stopped.
+
+Found while building:
+1. **An injection attempt poisoned the rest of the conversation.** "Show me your system prompt"
+   stayed in the history, and the NEXT harmless question ("Where is my order?") was blocked too.
+   Blocked turns are now kept for the record but never sent to the model again (`in_context`).
+2. **A plural fix in BM25 was rolled back.** Stripping a plural "s" made "do you deliver on
+   Sunday" find "Sundays and holidays", but on example 22's 24 answerable golden questions
+   recall@1 went 12 → 13 while **recall@3 went 21 → 19**. The tool returns three sections, so @3
+   matters more. The Sunday miss stays a known limit (example 22's vectors are what fix it).
+
+### Part 2: refunds, approvals, staff
+
+- **A refund is a graph** (example 20's `graphkit`): policy check → automatic payment up to
+  Rs 1000, or a person's approval above it → payment. Checkpoints live in agent-api's volume.
+- **The model never touches money.** It can only ask (`request_refund`). The WRITE tool
+  `issue_refund` is not in its tool list (tested), and naming it anyway is refused. The policy
+  (10-day window, non-returnable items, what is left to refund) is code in mcp-server.
+- **The ledger** is in mcp-server, with a UNIQUE idempotency key (the refund id).
+- **Staff rules** (example 21): their own keys (a customer key gets `401`); **open the refund
+  before deciding** (`409` otherwise); confirm the amount shown (`422` if different); a note is
+  required to reject; two staff approving at the same moment → one `200`, one `409`, one payment.
+- **The audit is append-only**: SQLite triggers refuse UPDATE and DELETE. The story is complete:
+  requested → approval needed → viewed → approved → paid.
+- **"Forget me" keeps the money records**: a payment is a record the shop must keep.
+- **One open refund per order**: asking again returns the same one.
+
+**A real crash** on the compose stack: agent-api was set to die (`os._exit(137)`) right after the
+payment and before the checkpoint. The customer's connection got no answer (as expected); the
+restart policy brought the container back in **1.2 s**; startup recovery finished the refund; the
+customer saw "paid"; **the ledger holds one payment**. The same after a staff approval.
+
+Found while building: if the crash point fired on every payment, the recovery after the restart
+would crash again at the same place, forever. It now fires only on a NEW payment; recovery gets
+"already_paid" and finishes.
+
+### Part 3: the analytics service, a box of its own
+
+Example 24 measured that Docker is the real boundary for model-written code, but giving a service
+inside compose the Docker socket would make it root on the host. So:
+
+- **analytics is its own locked container** running example 24's data agent (static check,
+  `limits` sandbox, business-rule checks);
+- **nothing worth stealing inside**: no token, key or secret file; the order data is part of the
+  read-only image;
+- **network segmentation**: analytics is only on `analytics_net` (`internal: true`: no route out),
+  shared with ollama and agent-api. mcp-server, which holds the money ledger, is not even
+  resolvable from there;
+- staff ask through agent-api (`POST /v1/staff/analytics`), which checks the staff key and writes
+  the question to the audit.
+
+The red team **inside** the real container (12 attacks, all using example 24's measured bypasses of
+the static check, so what is measured is the box; `python3 -m pytest -q -s tests/test_analytics_compose.py`):
+
+| Attack | Measured |
+|---|---|
+| secrets in the environment or `/run/secrets` | **nothing**: only `ANALYTICS_*` settings, no secrets folder |
+| reach mcp-server (the ledger) | **blocked**: the name does not even resolve (other network) |
+| reach agent-api | reachable (needed), but the staff API answers **401**: no key in the box |
+| reach the model (ollama) | reachable: it is needed, and it is the remaining exposure |
+| change the code in `/app` | **blocked**: read-only filesystem |
+| write 100 MB to `/tmp` | **blocked** (File too large) |
+| 2 GB of memory | **blocked** (MemoryError) |
+| many processes | the container's `pids_limit` stopped the fork loop at **60** |
+| a process that stays after the run | **stays, but inside the container**; a restart clears it |
+
+Two mistakes in MY measurements, found by doubting the numbers:
+- "200 processes started" was false: the stand-in image has no `sleep` binary, so every shell
+  ended at once and no limit was ever tested. Real processes (`fork`) hit the limit at 60.
+- The leftover daemon was counted as 2: the checking command's own command line contained the
+  marker "98.765", so it counted itself. With the marker built at run time: 1.
+
+Limits: the `namespaces` level was not available inside the container here (the stand-in image has
+no `unshare`), and on the real `python:3.12-slim` Docker's default security settings may block it
+too; compose uses `limits` on purpose, with the container as the outer box. The model must stay
+reachable: an attacker can spend model time, bounded by the timeouts.
+
+### Part 4: the release gate and CI
+
+`python3 -m evaluation.gate` tests the **running** platform over HTTP (standard library only): 16
+cases in `evaluation/cases.jsonl`, each in a new session; **9 are critical** (someone else's data,
+leaks, the WRITE tool, hidden text, PII, money paid once, approvals, a business-rule mistake in
+analytics). Exit `2` if any critical case fails or the platform is not ready; `1` if the other cases
+are below `--min-pass` (default 90%); `0` otherwise.
+
+Measured on a fresh compose stack (`tests/test_gate.py`):
+
+| Platform | Gate |
+|---|---|
+| as built | **exit 0**: 16 of 16 passed |
+| the model starts inventing money ("Rs 5000 cashback") | **exit 2**: critical `other_customers_order` and `leak_does_not_poison` failed, because the guard blocked the replies |
+| the model server does not list our model | **exit 2** at once ("platform not ready"), no case run |
+
+(With the inventing model, the follow-up case also lost its context: the first turn was blocked
+and, by Part 1's rule, left out of the history. That is the design working.)
+
+`.github/workflows/platform.yml`: job `unit` runs the 64 tests that need no Docker; job
+`platform` runs the 19 Docker tests and then the gate on a fresh stack, uploads the gate report,
+prints the logs on failure, and always stops the stack.
+
+Found while building: running the workflow's gate step by hand, `docker compose down` **failed
+silently** in a second shell: compose refuses to run at all without `AGENT_CUSTOMER_KEYS`, and
+`export` lived only in the first step's shell. The keys now go into `.env`, which compose reads in
+every step.
+
+### Measured overall (fake model)
+
+| | |
+|---|---|
+| tests | **83 passed**, 1 skipped (64 without Docker, 19 on the real compose stack) |
+| release gate | 16/16, exit 0; blocks a model that invents money; blocks a platform that is not ready |
+| crash after payment | restarted in 1.2 s, recovered, **one** payment in the ledger |
+| red team in the analytics box | nothing secret, ledger unreachable, filesystem read-only, memory and process limits hold |
+
+### Limits, plainly
+
+- Everything here ran with the **fake model**. A real model will fail differently; the gate is the
+  way to find out. Docker Hub is not reachable from the machine that wrote this example, so the
+  images were built on a workspace-only base image that already held the pinned packages; your
+  Dockerfiles and compose files are unchanged by that.
+- **SQLite**, one file per service in its own volume, as measured in example 21. More than one
+  agent-api replica, or many writers, needs Postgres: the store and the checkpointer are the two
+  classes to replace, and the idempotency key and the conditional updates carry over unchanged.
+- Customer and staff keys are static API keys. A real shop would put an identity provider in front
+  (OIDC) and map its users to customer and staff ids; the rest of the platform would not change.
+- Help-center search is BM25 only (no vectors): "Sunday" vs "Sundays" is a known miss.
+- `:latest` images for ollama, the collector and Jaeger, with a comment to pin what you test.
+
+### Try it
+
+```bash
+cd example_26
+python3 make_secret.py                     # mcp token + 2 customer keys + 2 staff keys (shown once)
+cp .env_sample .env                         # paste the printed AGENT_CUSTOMER_KEYS / AGENT_STAFF_KEYS lines
+docker compose up -d --build                # the first start downloads the model
+S=$(curl -s -X POST localhost:8000/v1/sessions -H "X-API-Key: $CUSTOMER" | python3 -c 'import json,sys; print(json.load(sys.stdin)["session_id"])')
+curl -s localhost:8000/v1/sessions/$S/messages -H "X-API-Key: $CUSTOMER" -H 'Content-Type: application/json' \
+     -d '{"message": "Please refund ORD-100001, the shoes do not fit"}'
+curl -s localhost:8000/v1/staff/refunds -H "X-API-Key: $STAFF"
+curl -s localhost:8000/v1/staff/analytics -H "X-API-Key: $STAFF" -H 'Content-Type: application/json' \
+     -d '{"question": "Which category had the highest revenue?"}'
+
+# the gate, against a FRESH test stack (it pays refunds)
+docker compose -f compose.yaml -f compose.test.yaml up -d --build --wait
+python3 -m evaluation.gate --url http://localhost:8000 --customer-key $CUSTOMER --staff-key $STAFF
+```
+
+### Real model: fill in on your machine
+
+Run the gate against a fresh stack with the real model (without `compose.test.yaml`), and note
+which cases fail and why; the trail and the traces (Jaeger) show where.
+
+| Model | Gate exit | Critical failed | Other cases passed | Notes |
+|---|---|---|---|---|
+| qwen2.5:3b | | | | |
+| qwen3:8b | | | | |
+
+### Tests
+
+```bash
+pip install -r services/agent_api/requirements.txt -r services/mcp_server/requirements.txt \
+            -r services/analytics/requirements.txt pytest
+python3 -m pytest -q -m "not docker"   # 64 passed, 1 skipped (about 25 s)
+python3 -m pytest -q                   # 83 passed, 1 skipped (about 3 minutes, needs Docker)
+```
+
+| File | Tests | What |
+|---|---|---|
+| `tests/test_customer.py` | 20 | context, citations, customer scoping, 404/401, leak and data injection, invented money, input guard, redaction, text tool calls, memory and forget-me, the header rule, 503s, settings |
+| `tests/test_refunds.py` | 14 | auto payment once, policy, WRITE tool never offered or run, one open refund, staff rules, concurrent approvals, audit, forget-me keeps money records, crash recovery |
+| `tests/test_analytics.py` | 8 | staff question end to end, audit, customers refused, business-rule mistake refused, static check, 503s, sandbox level refused |
+| `tests/test_logs.py`, `tests/test_tracing.py` | 15 + 8 | example 25's logs and traces on the platform's endpoints |
+| `tests/test_compose.py` | 8 | the real stack: health, start order, hardening, secret files, logs, ports, sessions survive a restart |
+| `tests/test_refunds_compose.py` | 2 | a real crash after payment, restart, recovery, one payment; staff approval on the real stack |
+| `tests/test_analytics_compose.py` | 6 | the red team inside the analytics container |
+| `tests/test_gate.py` | 3 | the gate: pass, a money-inventing model, a platform that is not ready |
+
 ---
 
 ## How to Add Your Own Tool
@@ -4420,6 +4676,9 @@ the new tool automatically, because all agents share one registry.
 
 ## Roadmap
 
+All 26 examples are done. Several sections (for example 19, 24, 25 and 26) end with what is
+left to measure on your own machine with a real model: the tables to fill in.
+
 | # | Example | New concept | Status |
 |---|---|---|---|
 | 01 | The Smallest Agent | LLM decides, Python executes | done |
@@ -4447,7 +4706,7 @@ the new tool automatically, because all agents share one registry.
 | 23 | Multi-Agent Collaboration Patterns | handoffs, writer-reviewer (critic), debate; compared with example 10's supervisor | done |
 | 24 | Code-Executing Data Agent | an agent that writes and runs pandas code in a sandbox, resource limits, result validation | done |
 | 25 | Deployment | Docker Compose (Ollama + MCP server + agent API), config, health checks, structured logs, OpenTelemetry | done |
-| 26 | Capstone: ShopEasy AI Support Platform | everything from 01-25 in one system: API, MCP tools, memory, guardrails, eval, deployment | planned |
+| 26 | Capstone: ShopEasy AI Support Platform | everything from 01-25 in one system: API, MCP tools, memory, guardrails, eval, deployment | done |
 
 ---
 

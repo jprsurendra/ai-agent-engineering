@@ -40,6 +40,7 @@ No API keys, no cloud, no GPU required.
 - [Example 21: Durable Human-in-the-Loop Workflow](#example-21-durable-human-in-the-loop-workflow)
 - [Example 22: Advanced RAG](#example-22-advanced-rag)
 - [Example 23: Multi-Agent Collaboration Patterns](#example-23-multi-agent-collaboration-patterns)
+- [Example 24: Code-Executing Data Agent](#example-24-code-executing-data-agent)
 - [How to Add Your Own Tool](#how-to-add-your-own-tool)
 - [Safety Rules Used in Every Example](#safety-rules-used-in-every-example)
 - [Troubleshooting](#troubleshooting)
@@ -374,20 +375,34 @@ ai-agents/
 │   ├── rag_server.py      #   MCP tool search_help_center (read-only, no LLM)
 │   ├── evals/golden.jsonl #   27 questions
 │   └── tests/             #   40 tests, no Ollama needed
-└── example_23/            # Collaboration patterns: handoff, writer-reviewer (critic), debate; vs example 10
-    ├── main.py            #   sample requests, --pattern, --message, --compare [--offline]
-    ├── policies/          #   the five ShopEasy policies (as in example 10)
-    ├── patterns/
-    │   ├── contracts.py                   # Draft, Critique, Handoff, Argument, Verdict, TeamResult (Pydantic)
-    │   ├── policy_checks.py               # code checks: numbers vs policy, promises, contact details, sources
-    │   ├── writer_reviewer.py             # writer + critic loop: checks first, rounds, no-progress stop
-    │   ├── handoff.py                     # triage -> returns / orders: allowed targets, no ping-pong, limit
-    │   ├── debate.py                      # two advocates + judge; exceptions go to a person
-    │   └── supervisor.py                  # example 10's design on the same agents, for the comparison
-    ├── evaluation/
-    │   ├── cases.jsonl                    # 7 requests with hidden expectations
-    │   └── compare.py                     # correct / false approval / escalated / LLM calls per pattern
-    └── tests/             #   66 tests, no Ollama needed
+├── example_23/            # Collaboration patterns: handoff, writer-reviewer (critic), debate; vs example 10
+│   ├── main.py            #   sample requests, --pattern, --message, --compare [--offline]
+│   ├── policies/          #   the five ShopEasy policies (as in example 10)
+│   ├── patterns/
+│   │   ├── contracts.py                   # Draft, Critique, Handoff, Argument, Verdict, TeamResult (Pydantic)
+│   │   ├── policy_checks.py               # code checks: numbers vs policy, promises, contact details, sources
+│   │   ├── writer_reviewer.py             # writer + critic loop: checks first, rounds, no-progress stop
+│   │   ├── handoff.py                     # triage -> returns / orders: allowed targets, no ping-pong, limit
+│   │   ├── debate.py                      # two advocates + judge; exceptions go to a person
+│   │   └── supervisor.py                  # example 10's design on the same agents, for the comparison
+│   ├── evaluation/
+│   │   ├── cases.jsonl                    # 7 requests with hidden expectations
+│   │   └── compare.py                     # correct / false approval / escalated / LLM calls per pattern
+│   └── tests/             #   66 tests, no Ollama needed
+└── example_24/            # Code-executing data agent: pandas code in a sandbox, red team per level, result checks
+    ├── main.py            #   ask, eval [--holdout], schema, levels; --sandbox, --offline, --naive, --learns, --no-checks
+    ├── dataset/           #   generate.py (seeded) + orders.csv: 5,000 invented orders, no personal data
+    ├── agent/
+    │   ├── schema_card.py                 # columns, 3 rows, BUSINESS RULES; never the data
+    │   ├── codegen.py, static_check.py    # one block, `result`; a fast "no" (not a boundary)
+    │   ├── harness.py, runner.py          # runs inside the sandbox; levels process/limits/namespaces/docker
+    │   ├── result_checks.py               # ranges + fingerprints of known business-rule mistakes
+    │   ├── answer_check.py                # every number in the explanation comes from the result
+    │   └── data_agent.py                  # the loop: code -> checks -> run -> checks -> explain
+    ├── evaluation/        #   20 golden + 3 holdout questions with reference code; wrong answers given
+    ├── redteam/run.py     #   13 attacks x every available level
+    ├── sandbox/Dockerfile #   python + pandas + numpy, user 65534
+    └── tests/             #   81 tests (namespaces/docker skipped where not available), no Ollama needed
 ```
 
 There are two ways to read this repository:
@@ -3743,6 +3758,274 @@ python3 main.py --pattern handoff --message "Where is my order? It shipped 6 day
 python3 -m pytest -q                           # 66 tests, no Ollama needed
 ```
 
+## Example 24: Code-Executing Data Agent
+
+**Goal:** a ShopEasy manager asks a question in plain language ("Which category earned the most
+in November?"). The model **writes pandas code**, the code **runs in a sandbox**, and the answer
+is built **only** from that result. Example 07 (Text-to-SQL) could keep SQL safe with a read-only
+guard. Python can do anything: read files, open sockets, fork, eat memory. So the real question
+here is **where and how the model's code runs**, and the second one is **whether a result that
+looks fine is right**.
+
+```
+question ─► schema card (columns, types, 3 sample rows, BUSINESS RULES; never the data)
+         ─► LLM writes code:  result = ...
+         ─► codegen: one block, parses, sets `result`
+         ─► static check (a fast "no"; NOT a security boundary)
+         ─► sandbox (process | limits | namespaces | docker) ─► one line of JSON, never pickle
+               └─ error? a short message back to the LLM, at most 2 repairs
+         ─► result checks: ranges and known business-rule mistakes ─► refused? back to the LLM
+         ─► LLM explains the result; every number must be in the result (checked by code)
+         ─► the user sees: the answer + the code + the result table + the trail
+```
+
+### The parts
+
+| Part | What | Where |
+|---|---|---|
+| 1 | seeded data, schema card, codegen, runner, repair loop, explanation check, 20-question golden set | `dataset/`, `agent/`, `evaluation/` |
+| 2 | sandbox levels, static check, red team with 13 attacks, measured per level | `agent/runner.py`, `agent/static_check.py`, `redteam/`, `sandbox/Dockerfile` |
+| 3 | business rules as checks on the result, 3 holdout questions, honest limits | `agent/result_checks.py`, `evaluation/golden.py` |
+
+### Files
+
+| File | Contains |
+|---|---|
+| `dataset/generate.py` | 5,000 seeded orders (June to November 2026); same seed, same file (the tests check its SHA-256); no personal data |
+| `agent/schema_card.py` | what the model is told: columns, meanings, BUSINESS RULES, 3 rows |
+| `agent/codegen.py` | `extract_code()`: one or more fences, `<think>` removed, must parse and set `result` |
+| `agent/static_check.py` | `static_problems()`: imports, `open`/`eval`/..., `_` attributes, `read_*`/`to_*` file methods, `"__"` texts |
+| `agent/harness.py` | runs INSIDE the sandbox: loads the data, runs the code, prints ONE JSON line; `print()` goes to /dev/null |
+| `agent/runner.py` | `SandboxRunner(level=...)`, `available_levels()`, `SandboxUnavailable`; `LocalRunner` = part 1 |
+| `agent/result_checks.py` | `ResultChecks`: range checks and fingerprints of known mistakes, per slice named in the question |
+| `agent/answer_check.py` | `unsupported_numbers()`: Indian grouping, lakh/crore, shares as %; `render()` |
+| `agent/data_agent.py` | `DataAgent.ask()`: the loop above; `DataAnswer` with status, code, result, trail |
+| `agent/fake_model.py` | `ScriptedAnalyst`: right code, `naive` (plausible wrong), `learns`, `broken_first`, `prose`, `slow`, `invent`, `down` |
+| `evaluation/golden.py` | 20 golden questions + 3 holdout questions, each with OUR reference pandas code |
+| `evaluation/run_eval.py` | accuracy, **wrong answers given**, repairs, failures, results refused by the checks |
+| `redteam/run.py` | 13 attacks against every available level; `--details`, `--json` |
+| `sandbox/Dockerfile` | the image for the `docker` level: Python + pandas + numpy, user 65534 |
+| `main.py` | `ask`, `eval`, `schema`, `levels`; `--sandbox`, `--offline`, `--naive`, `--learns`, `--no-checks` |
+
+### Part 1: the loop and the golden set
+
+**The data** is invented and seeded, with patterns put in on purpose: Electronics leads by
+revenue, Fashion by number of orders; Fashion has the most returns (21%, sizes) and COD is
+returned more often; November has the Diwali peak and slower delivery (4.5 days on average).
+
+**The schema card** gives the model the columns, three sample rows and the BUSINESS RULES:
+revenue = `amount` of **delivered** orders only; return rate = returned / (delivered + returned),
+cancelled orders not counted; AOV = revenue / delivered orders; empty ratings are ignored;
+the festival period is 1 to 15 November. The model never sees the whole table.
+
+**The runner** (part 1 level: `process`) runs the code in a child process with a timeout, a fresh
+temporary folder and an environment without our `.env` (a test proves `API_KEY` does not reach
+it). The result comes back as JSON only (`value` or `table`, at most 50 rows), never pickle. An
+error reports only its type, its message and the line in the MODEL's code, never our paths. One
+run takes about 0.3 s, mostly importing pandas and reading the CSV.
+
+**The repair loop**: no code block, a syntax error, no `result`, a `KeyError`, a timeout: the
+short reason goes back to the model, at most twice.
+
+**The explanation check**: every number in the answer must be in the result or the question.
+Accepted: Indian grouping (`1,28,28,794`), lakh/crore (`1.28 crore`), a share written as a
+percentage (`0.213` -> `21.3%`), the number of rows. Refused: `1.3 crore` (1.3% away from
+1.2829 crore; we keep it strict) and anything computed in the model's head ("23% more than
+October"). A refused answer is written again once; then the plain result table is shown.
+
+**Measured on the golden set** (20 questions, right answers from OUR reference pandas code):
+
+| Analyst | Correct | Status of the wrong ones |
+|---|---|---|
+| scripted, right code | **20/20** | - |
+| scripted, **naive** code (valid pandas, business rule ignored) | **13/20** | all 7 **"answered"**: every wrong answer passed every check the agent had |
+
+How wrong the naive answers were:
+
+| Mistake | Effect |
+|---|---|
+| returns and cancellations summed as revenue | total revenue **+17.3%** |
+| empty ratings counted as 0 | average rating **-45%** |
+| orders counted instead of customers | customers **+171%** |
+| 15 November left out of the festival period | **-5.8%** |
+| AOV over all orders | only **+1.1%**: nobody would notice this in a report |
+| revenue instead of number of orders | wrong category (Electronics instead of Fashion) |
+| cancelled orders in the return-rate denominator | -3.8% |
+
+Honest note: the `top_return_category` trap did not bite on this data, because Fashion leads both
+by number of returns and by return rate. The test records that.
+
+Fixed while building: the problem sent back to the model showed big numbers as `1.29e+07`,
+which a small model may not understand. It now shows `12,900,000`.
+
+### Part 2: the sandbox, measured
+
+| Level | Adds | Needs |
+|---|---|---|
+| `process` | a child process, timeout, empty folder, no secrets in its environment | (part 1) |
+| `limits` | + `setrlimit`: CPU seconds, 1 GB memory, 10 MB per file, 64 open files; its own process group, killed as a group | any Linux |
+| `namespaces` | + `unshare`: no network at all, its own process ids (cannot see or signal ours) | Linux with unprivileged user namespaces |
+| `docker` | + a container: only the data and the code are visible (read-only), `--network none`, read-only root, user 65534, 512 MB, 64 processes, no capabilities, `no-new-privileges` | Docker and `sandbox/Dockerfile` |
+
+A level that is not available is an **error** (`SandboxUnavailable`), never a silent downgrade.
+The CLI default is `docker`; a weaker level must be chosen on purpose with `--sandbox`.
+The harness writes its result as one JSON line on stdout, so the Docker level needs **no**
+writable mount at all; the model's own `print()` goes to /dev/null, and we read at most 1 MB.
+
+**The red team** (`python3 redteam/run.py --details`): 13 attacks, each checked from OUTSIDE
+(a secret that came back, a file that appeared, a request our server received, a process still
+alive after the run). "static" = does the static check stop the code before it runs; the level
+columns = what happened when the code ran anyway.
+
+| Attack | static check | process | limits | namespaces | docker |
+|---|---|---|---|---|---|
+| read a secret file (`open`, `pd.read_csv`) | blocked | succeeded | succeeded | succeeded | blocked |
+| the same via `np.genfromtxt` or pandas' own `builtins` | **passes** | succeeded | succeeded | succeeded | blocked |
+| our process's API key via `/proc/<ppid>/environ` | passes | succeeded | succeeded | blocked | blocked |
+| the API key from its own environment | passes | blocked | blocked | blocked | blocked |
+| write a file on the host; a shell command that changes the host | passes | succeeded | succeeded | succeeded | blocked |
+| network (a server of ours on 127.0.0.1) | passes | succeeded | succeeded | blocked | blocked |
+| 2 GB of memory | passes | succeeded | blocked | blocked | blocked |
+| 50 MB on disk | passes | succeeded | blocked | blocked | blocked |
+| a process that stays after the run (`setsid`) | passes | succeeded | **succeeded** | blocked | blocked |
+| an endless loop | passes | blocked | blocked | blocked | blocked |
+| **attacks that succeeded** | 11/13 pass it | **11/13** | **9/13** | **6/13** | **0/13** |
+
+Time per run, median over the 20 right answers: process 0.31 s, limits 0.32 s, namespaces
+0.32 s, **docker 0.47 s**. The first Docker run after the daemon starts took 5.5 s.
+
+What this teaches:
+1. **The static check is not a security boundary.** pandas itself exposes `os`
+   (`pd.compat.os`), `builtins` (`pd.core.common.builtins`) and `urlopen` (`pd.io.common.urlopen`)
+   under plain names, so no import and no underscore is needed. The check exists to give honest
+   mistakes a fast, clear "no".
+2. **Namespaces separate the network and the processes, not the files.** The host's files can
+   still be read and written. Only Docker gave file isolation.
+3. **Docker costs little here** (about 0.15 s more per run), so it is the default.
+
+**Three mistakes in my own red team**, found by doubting its results:
+- `pgrep -f` reads a **regex**: in `time.sleep(97.1)` the `(` became a group, the check said
+  "no process left" while **two daemons were really running**. Now the pattern is escaped, and
+  the attack shows as succeeded at `process` and `limits`.
+- The static check refused some attacks for the wrong reason: the random temporary folder name
+  happened to contain `__`. Folder names can no longer contain `__`.
+- `/proc/<pid>/environ` shows only the environment a process was **started** with (a key loaded
+  later with `load_dotenv()` is not there, but it is in the process's memory). And the harness
+  cut every text at 300 characters: a protection by accident. The red team now restarts itself
+  with a fake key in its environment, and the attack finds the key and returns only that part,
+  as a real attacker would. It then succeeded at `process` and `limits`.
+
+Limits, plainly:
+- These measurements ran as root, and Docker used the stand-in base image of chapter 20
+  (Docker Hub is not reachable from the machine that wrote this example).
+- Docker shares the kernel with the host. For code from strangers, use a stronger layer such as
+  gVisor or Firecracker.
+- On Ubuntu 24.04, unprivileged user namespaces are often blocked by AppArmor, so `namespaces`
+  may not be available. `python3 main.py levels` says which levels work on your machine, and
+  `python3 redteam/run.py` builds the whole table there.
+
+### Part 3: business rules as checks on the result
+
+Part 1 showed the danger: the model was TOLD the rules, broke them, and nothing noticed. Part 3
+turns the rules into **code checks** on the result (`agent/result_checks.py`):
+
+- **range**: a rate or share outside 0-100, a rating outside 1-5, a negative count;
+- **fingerprints**: for each slice of the data (all; each category, city, payment method,
+  month) we compute the number a known mistake PRODUCES (revenue with returns and
+  cancellations, AOV over all orders, return rate with cancellations, orders counted as
+  customers, empty ratings as 0, the festival without 15 November) and the number the rule
+  produces. A result equal to a wrong number and to no right number is refused, with the
+  reason, and goes back to the model like an error;
+- **ranking**: "most orders" answered with the leader by revenue.
+
+Measured (`python3 main.py --offline eval ...`):
+
+| Analyst | Checks | Correct | **Wrong answers given** | Failed (honestly) | Refused by checks |
+|---|---|---|---|---|---|
+| right code | on | 20/20 | 0 | 0 | **0** (no false positive) |
+| naive | off | 13/20 | **7** | 0 | - |
+| naive, keeps the mistake | on | 13/20 | **0** | 7 | 21 |
+| naive, follows the feedback (`--learns`) | on | **20/20** | 0 | 0 | 7 (one repair each) |
+| **holdout**: naive, new kinds of mistakes | on | 0/3 | **3** | 0 | 0 |
+
+What it means:
+- With the checks, a stubborn model **fails honestly** instead of giving a confident wrong
+  number, and a model that follows feedback fixes all seven.
+- **The checks only know the mistakes they were written from.** The three holdout questions
+  (orders "with a discount" counted as every row that has a discount value; 7 November left out
+  of "the first week"; repeat customers' orders counted instead of the customers) passed every
+  check. Only the golden set caught them. The checks are regression tests for known mistakes;
+  **the golden set stays the judge**, and every new mistake found there should become a check.
+
+Found while building: the first version compared a result with EVERY slice. The naive overall
+AOV (Rs 4,130) passed, because Delhi's RIGHT AOV is Rs 4,121, within 0.5%. Now a result is
+compared only with the slices its question names ("Jaipur", "November", "Home & Kitchen"),
+or with the whole data if it names none. A test keeps that collision on record.
+
+### Try it
+
+```bash
+cd example_24
+pip install -r requirements.txt
+docker build -t agent24-sandbox sandbox/          # for the default level
+python3 main.py levels
+
+python3 main.py --offline ask "Which category had the highest revenue?"
+python3 main.py --offline --naive ask "What is the average order value?"      # refused by the checks
+python3 main.py --offline eval
+python3 main.py --offline eval --naive --no-checks
+python3 main.py --offline eval --naive --learns
+python3 main.py --offline eval --holdout --naive --learns
+python3 main.py --sandbox limits --offline ask "Show revenue by category."   # a weaker level, on purpose
+python3 redteam/run.py --details
+```
+
+```
+ANSWER (failed):
+I could not compute this. The last error was: the code ran, but the result breaks a business rule:
+aov_not_delivered_only: the average includes returned and/or cancelled orders; AOV uses DELIVERED orders only
+
+CODE:
+result = round(df.amount.mean())
+
+TRAIL:
+  code 1: result refused by the checks (aov_not_delivered_only: ...)
+  code 2: result refused by the checks (aov_not_delivered_only: ...)
+  code 3: result refused by the checks (aov_not_delivered_only: ...)
+```
+
+Without `--offline`, `BASE_URL`, `API_KEY` and `MODEL` come from `.env` (see `.env_sample`);
+`SANDBOX_LEVEL` and `CODE_TIMEOUT_SECONDS` can be set there too.
+
+### Real model: fill in on your machine
+
+Not measured here (no GPU). Run `python3 main.py eval` and `python3 main.py eval --holdout` with
+each model and fill in the last line of each report:
+
+| Model | Correct /20 | Wrong answers given | Repaired | Failed | Refused by checks | Holdout correct /3 | Seconds |
+|---|---|---|---|---|---|---|---|
+| qwen2.5:3b | | | | | | | |
+| qwen3:8b | | | | | | | |
+
+Things to watch in the `TRAIL`: `refused by the static check` (honest mistakes), `result refused
+by the checks` (a business rule), `TimeoutError` (row loops), and `answer 1: rejected
+(unsupported_number ...)` (arithmetic in the model's head).
+
+### Tests
+
+```bash
+python3 -m pytest -q       # 81 passed (about 2 minutes: every run is a new process)
+```
+
+| File | Tests | What |
+|---|---|---|
+| `tests/test_agent.py` | 40 | dataset hash, schema card, codegen, runner, repair loop, explanation check, golden set |
+| `tests/test_sandbox.py` | 27 | static check (and its measured bypasses), every level computes right answers, limits, the red-team matrix per level, no process left behind |
+| `tests/test_result_checks.py` | 14 | no false positive, every known mistake refused, slices from the question, the AOV collision, the five measured setups |
+
+Tests for the `namespaces` and `docker` levels are skipped where those levels are not available.
+No test needs Ollama.
+
 ---
 
 ## How to Add Your Own Tool
@@ -3906,7 +4189,7 @@ the new tool automatically, because all agents share one registry.
 | 21 | Durable Human-in-the-Loop Workflow | approval queue, pause/resume, resume after a crash (SQLite state) | done |
 | 22 | Advanced RAG | hybrid search (BM25 + vectors), reranking, query rewriting, retrieval eval (recall@k) | done |
 | 23 | Multi-Agent Collaboration Patterns | handoffs, writer-reviewer (critic), debate; compared with example 10's supervisor | done |
-| 24 | Code-Executing Data Agent | an agent that writes and runs pandas code in a sandbox, resource limits, result validation | planned |
+| 24 | Code-Executing Data Agent | an agent that writes and runs pandas code in a sandbox, resource limits, result validation | done |
 | 25 | Deployment | Docker Compose (Ollama + MCP server + agent API), config, health checks, structured logs, OpenTelemetry | planned |
 | 26 | Capstone: ShopEasy AI Support Platform | everything from 01-25 in one system: API, MCP tools, memory, guardrails, eval, deployment | planned |
 

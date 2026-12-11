@@ -41,6 +41,7 @@ No API keys, no cloud, no GPU required.
 - [Example 22: Advanced RAG](#example-22-advanced-rag)
 - [Example 23: Multi-Agent Collaboration Patterns](#example-23-multi-agent-collaboration-patterns)
 - [Example 24: Code-Executing Data Agent](#example-24-code-executing-data-agent)
+- [Example 25: Deployment](#example-25-deployment)
 - [How to Add Your Own Tool](#how-to-add-your-own-tool)
 - [Safety Rules Used in Every Example](#safety-rules-used-in-every-example)
 - [Troubleshooting](#troubleshooting)
@@ -389,20 +390,31 @@ ai-agents/
 │   │   ├── cases.jsonl                    # 7 requests with hidden expectations
 │   │   └── compare.py                     # correct / false approval / escalated / LLM calls per pattern
 │   └── tests/             #   66 tests, no Ollama needed
-└── example_24/            # Code-executing data agent: pandas code in a sandbox, red team per level, result checks
-    ├── main.py            #   ask, eval [--holdout], schema, levels; --sandbox, --offline, --naive, --learns, --no-checks
-    ├── dataset/           #   generate.py (seeded) + orders.csv: 5,000 invented orders, no personal data
-    ├── agent/
-    │   ├── schema_card.py                 # columns, 3 rows, BUSINESS RULES; never the data
-    │   ├── codegen.py, static_check.py    # one block, `result`; a fast "no" (not a boundary)
-    │   ├── harness.py, runner.py          # runs inside the sandbox; levels process/limits/namespaces/docker
-    │   ├── result_checks.py               # ranges + fingerprints of known business-rule mistakes
-    │   ├── answer_check.py                # every number in the explanation comes from the result
-    │   └── data_agent.py                  # the loop: code -> checks -> run -> checks -> explain
-    ├── evaluation/        #   20 golden + 3 holdout questions with reference code; wrong answers given
-    ├── redteam/run.py     #   13 attacks x every available level
-    ├── sandbox/Dockerfile #   python + pandas + numpy, user 65534
-    └── tests/             #   81 tests (namespaces/docker skipped where not available), no Ollama needed
+├── example_24/            # Code-executing data agent: pandas code in a sandbox, red team per level, result checks
+│   ├── main.py            #   ask, eval [--holdout], schema, levels; --sandbox, --offline, --naive, --learns, --no-checks
+│   ├── dataset/           #   generate.py (seeded) + orders.csv: 5,000 invented orders, no personal data
+│   ├── agent/
+│   │   ├── schema_card.py                 # columns, 3 rows, BUSINESS RULES; never the data
+│   │   ├── codegen.py, static_check.py    # one block, `result`; a fast "no" (not a boundary)
+│   │   ├── harness.py, runner.py          # runs inside the sandbox; levels process/limits/namespaces/docker
+│   │   ├── result_checks.py               # ranges + fingerprints of known business-rule mistakes
+│   │   ├── answer_check.py                # every number in the explanation comes from the result
+│   │   └── data_agent.py                  # the loop: code -> checks -> run -> checks -> explain
+│   ├── evaluation/        #   20 golden + 3 holdout questions with reference code; wrong answers given
+│   ├── redteam/run.py     #   13 attacks x every available level
+│   ├── sandbox/Dockerfile #   python + pandas + numpy, user 65534
+│   └── tests/             #   81 tests (namespaces/docker skipped where not available), no Ollama needed
+└── example_25/            # Deployment: agent-api + mcp-server + ollama in compose; logs, drills, OpenTelemetry
+    ├── compose.yaml       #   ollama, model-pull, mcp-server, agent-api, otel-collector, jaeger; secrets; hardening
+    ├── compose.test.yaml  #   fake model + OTLP sink instead of ollama / collector (tests, CI)
+    ├── make_secret.py     #   secrets/mcp_token.txt and an API key (only its sha256 goes into .env)
+    ├── services/
+    │   ├── mcp_server/    #   stateless MCP streamable-http, token gate, Dockerfile (user 10001)
+    │   └── agent_api/     #   FastAPI /v1/ask, live/ready, agent loop, GenAI spans and metrics, Dockerfile
+    ├── otel/collector.yaml#   OTLP in; traces to Jaeger, metrics to the debug log
+    ├── testing/           #   fake_llm (OpenAI-compatible, /control for drills), otel_sink
+    ├── measure_tracing.py #   request time with tracing off / on / sampled
+    └── tests/             #   61 tests: in-process, real compose stack, failure drills, traces from containers
 ```
 
 There are two ways to read this repository:
@@ -4026,6 +4038,250 @@ python3 -m pytest -q       # 81 passed (about 2 minutes: every run is a new proc
 Tests for the `namespaces` and `docker` levels are skipped where those levels are not available.
 No test needs Ollama.
 
+## Example 25: Deployment
+
+**Goal:** the agents so far ran in one process. Here the ShopEasy support agent becomes **three
+services** started with one command (`docker compose up`), so that it runs, breaks, recovers
+and can be followed from end to end like a real production system: configuration and secrets,
+health, structured logs, graceful shutdown, failure drills, and OpenTelemetry traces and
+metrics across services.
+
+```
+                 ┌──────────────────────── docker compose ────────────────────────┐
+user ─HTTP─►  agent-api (FastAPI) ──MCP streamable-http──►  mcp-server (ShopEasy tools)
+                 │   └──OpenAI API──►  ollama (qwen2.5:3b; models in a volume)
+                 │                       ▲
+                 │                  model-pull (runs once: ollama pull, then exits 0)
+                 └── OTLP/HTTP ──►  otel-collector ──►  Jaeger (traces UI, :16686)
+                      ▲ mcp-server sends here too
+logs: one JSON object per line on stdout, each with service, request_id and trace_id
+```
+
+### The parts
+
+| Part | What | Where |
+|---|---|---|
+| 1 | two services, config and secrets, Dockerfiles, compose with start order, end-to-end test | `services/`, `compose.yaml`, `compose.test.yaml`, `make_secret.py` |
+| 2 | JSON logs, one request id across services, redaction, graceful shutdown, 7 failure drills | `*/logs.py`, `tests/test_drills.py` |
+| 3 | OpenTelemetry: one trace through both containers, GenAI spans and metrics, privacy, cost | `*/telemetry.py`, `otel/collector.yaml`, `measure_tracing.py` |
+
+### Files
+
+| File | Contains |
+|---|---|
+| `services/mcp_server/mcp_server/app.py` | MCP server (stateless streamable-http), `TokenGate` (bearer token, open `/health/*`), request ids, access log |
+| `services/mcp_server/mcp_server/settings.py` | `MCP_*` settings; the token from `/run/secrets/mcp_token`; fail fast |
+| `services/agent_api/agent_api/app.py` | FastAPI: `POST /v1/ask`, `/health/live`, `/health/ready`, request-id middleware, 401/422/503 |
+| `services/agent_api/agent_api/agent.py` | the JSON-prompting loop; `invoke_agent` and `chat` spans; token and duration metrics |
+| `services/agent_api/agent_api/tools.py` | one MCP client per request; tool-call counter; `X-Request-ID` to mcp-server |
+| `services/agent_api/agent_api/settings.py` | `AGENT_*` settings; API keys as sha256 only; URL and token checks |
+| `*/logs.py`, `*/telemetry.py` | the same file in both services: JSON lines with redaction; OTLP setup |
+| `services/*/Dockerfile` | `python:3.12-slim`, pinned requirements, user 10001, `HEALTHCHECK` |
+| `compose.yaml` | ollama, model-pull, mcp-server, agent-api, otel-collector, jaeger; secrets; hardening |
+| `compose.test.yaml` | the fake model instead of Ollama, an OTLP sink instead of the collector |
+| `otel/collector.yaml` | OTLP in; traces to Jaeger; metrics to the debug log |
+| `testing/fake_llm/server.py` | an OpenAI-compatible fake model with a test-only `/control` (delay, model, healthy) |
+| `testing/otel_sink/server.py` | keeps OTLP exports for the tests to decode |
+| `make_secret.py` | `secrets/mcp_token.txt` and an API key (printed once; only its hash goes into `.env`) |
+| `measure_tracing.py` | request time with tracing off, on, and sampled |
+
+### Part 1: services, configuration, compose
+
+**mcp-server**: MCP over streamable-http, **stateless** (`stateless_http=True`): any replica can
+answer any request, so it scales without sticky sessions. Every `/mcp` request needs the
+bearer token (constant-time compare); `/health/*` is open. DNS-rebinding protection answers
+`421` for a Host header that is not in `MCP_ALLOWED_HOSTS`. A bad order id comes back as a
+clear `ToolError` message, not a bare "Error executing tool".
+
+**agent-api**: `POST /v1/ask` needs `X-API-Key`; the service stores only the keys' sha256. The
+tools are discovered from the MCP server on every request (`list_tools`). Errors a caller can act
+on, never a stack trace: `401` (key), `422` (body), `503` with which dependency is down.
+`/health/live` says the process answers; `/health/ready` checks NOW that the model server
+lists **our model** (Ollama: pulled) and that mcp-server is ready.
+
+**Configuration** with `pydantic-settings`, read once and checked: a short token, a key that is
+not a sha256, a URL without `http://` stop the service at start with exit code 2 and the reason.
+The MCP token comes only from a Docker secret **file** (`/run/secrets/...`), never from an
+environment variable and never from the image.
+
+**compose.yaml**: `model-pull` runs once and exits; agent-api starts only when mcp-server is
+healthy **and** the model is pulled (`service_completed_successfully`). Only agent-api is
+published, and only on `127.0.0.1`. Both services run as user 10001 with a read-only root
+filesystem, `cap_drop: ALL` and `no-new-privileges`.
+
+Measured on the real compose stack (with the fake model):
+- the whole stack was healthy in **13 s**, and agent-api started after model-pull had finished
+  (a test compares the containers' timestamps);
+- an answer came through all three services; a request without a key got `401`;
+- both services run as uid 10001 with a read-only root filesystem;
+- the token was in neither `docker inspect` (env, config) nor the logs; mcp-server is not
+  reachable from the host.
+
+Found while building:
+- DNS-rebinding protection refused my own test on port 18001 with `421`: the protection works.
+  The allowed hosts now come from the settings.
+- A bad order id reached the client as "Error executing tool" only. It now raises `ToolError`
+  with the reason.
+- One of my checks said agent-api had a "token in env". It was the 64-character API key hash.
+  `docker inspect` settled it: the token is not there.
+
+### Part 2: logs, request ids, shutdown, failure drills
+
+**JSON logs** in both services: one object per line with `ts`, `level`, `service`, `logger`,
+`msg`, `request_id`, `trace_id` and the fields of the event. Exactly one access line per request
+(method, path, status, `duration_ms`); health checks log at DEBUG. Log rotation in compose:
+3 × 10 MB per container.
+
+**One request across services**: the `X-Request-ID` header travels from agent-api to mcp-server,
+so `docker compose logs | grep <id>` shows one request's lines from both services (tested on the
+real docker logs). An unsafe id (newline, JSON tricks, wrong length) is replaced by a new one.
+
+**Redaction**, the last line of defence in every message and field: e-mail addresses, mobile
+numbers (also with +91), bearer tokens and API keys. Order ids and amounts stay untouched.
+
+**Graceful shutdown**: `stop_grace_period: 30s` and uvicorn's graceful timeout.
+
+**Failure drills** on the real compose stack (`python3 -m pytest -q -s tests/test_drills.py`):
+
+| Drill | Measured |
+|---|---|
+| `docker compose stop` (SIGTERM) while a request runs | the request **finished (200)**; the stop waited 5.9 s for it; ready again 1.2 s after start |
+| the same with `docker compose kill` (SIGKILL) | the request got **no answer at all**: this is what no grace period means |
+| mcp-server's process exits | readiness `503` at once; a request during the outage got a **clear 503 in 0.01 s**, it did not hang; the restart policy brought it back in 1.2 s |
+| the model answers after 10 s | **503 after exactly 3.0 s** (our timeout), not a 10 s wait |
+| model server stopped, then started | readiness `503` (`model: down`); a request `503` in 0.02 s; ready 0.2 s after the start |
+| the model was never pulled | readiness `503` (`model_missing`) |
+| a container fails its healthcheck | "unhealthy" after 31 s, but **Docker did not restart it** (restarts 0) |
+
+(The graceful-stop request took 6.1 s: the model's 3 s delay hit both model calls, choosing the
+tool and writing the answer.)
+
+**The most important lesson**: compose healthchecks only decide the start order and show a status.
+Plain Docker does **not** restart an unhealthy container (Swarm and Kubernetes do); the restart
+policy acts only when the process really exits. Something else must act on "unhealthy": an
+orchestrator, monitoring, an alert.
+
+### Part 3: OpenTelemetry
+
+**Most of the tracing was already built in.** MCP SDK 2.3 makes a client span for every MCP
+request, puts the W3C trace context into the MCP message (`_meta`), and its server middleware
+continues the trace. FastAPI 0.165 makes the HTTP server span and reads an incoming
+`traceparent`. Both stay no-ops until an SDK provider is configured. Our part:
+
+- `telemetry.py`: SDK providers, `BatchSpanProcessor`, OTLP/HTTP exporters, resource
+  (`service.name`, `service.version`, `deployment.environment.name`). Switched on only when
+  `OTEL_EXPORTER_OTLP_ENDPOINT` is set. Sampling with the standard variables
+  (`OTEL_TRACES_SAMPLER=parentbased_traceidratio`, `OTEL_TRACES_SAMPLER_ARG`); "parentbased"
+  keeps a trace whole across services.
+- `agent.py`: an `invoke_agent shopeasy-support` span around the loop, a `chat <model>` span
+  per model call with the GenAI semantic conventions as installed
+  (`gen_ai.operation.name`, `gen_ai.provider.name` (the newer name; `gen_ai.system` is the old
+  one), `gen_ai.request.model`, `gen_ai.response.model`, `gen_ai.usage.input_tokens`,
+  `gen_ai.usage.output_tokens`, `gen_ai.response.finish_reasons`), and the metrics
+  `gen_ai.client.token.usage` and `gen_ai.client.operation.duration`, plus our
+  `shopeasy.agent.tool_calls` counter. FastAPI adds `http.server.request.duration`.
+- `logs.py`: `trace_id` in every log line comes from the current span, so a log line leads to its
+  trace and back.
+
+One request, one trace, through both containers (measured, in-process and on the real stack):
+
+```
+POST /v1/ask                                   agent-api   (FastAPI)
+└ fastapi.endpoint
+  └ invoke_agent shopeasy-support              agent-api   (ours)
+    ├ MCP send server/discover, tools/list     agent-api   (MCP SDK, client)
+    ├ chat qwen2.5:3b                          agent-api   (ours: model, tokens)
+    ├ MCP send tools/call get_order_status     agent-api   (MCP SDK, client)
+    │ └ tools/call get_order_status            mcp-server  (MCP SDK, server; parent in the OTHER container)
+    └ chat qwen2.5:3b                          agent-api
+```
+
+**Privacy by default**: the customer's text is in **no** span attribute (tested with an e-mail and
+a mobile number, in-process and in the exported protobuf). `AGENT_TRACE_CONTENT=true` adds a
+**redacted** 200-character preview of the prompt to `chat` spans, for debugging only.
+
+Measured on the real compose stack (the OTLP sink decodes what the containers send):
+- one trace spans both containers; the server span's parent is the client span in agent-api;
+- the `trace_id` in mcp-server's tool log line is the trace's id;
+- metrics arrive: token usage, tool calls, HTTP duration;
+- **graceful stop**: spans still waiting in the batch buffer were sent. (The OpenTelemetry SDK also
+  flushes at a normal exit by itself; our `shutdown_telemetry()` is a second safety.)
+- **hard kill**: agent-api's spans of that request were **lost**; only mcp-server's part arrived.
+  Another reason for a grace period.
+
+**What tracing costs** (`python3 measure_tracing.py --requests 300`: fake model, real mcp-server,
+in-process agent-api, about 13 spans per request; two runs on a two-core machine):
+
+| Run | Tracing | Median ms | p95 ms | OTLP exports |
+|---|---|---|---|---|
+| 1 | off | 30.8 | 44.2 | 0 |
+| 1 | on | 36.5 | 52.2 | 11 |
+| 1 | off | 34.6 | 48.3 | 0 |
+| 1 | on | 39.5 | 55.7 | 11 |
+| 2 | off | 38.3 | 52.6 | 0 |
+| 2 | on | 35.6 | 47.7 | 11 |
+| 2 | sampled (10%) | 34.8 | 58.9 | 5 |
+| 2 | off | 43.2 | 51.1 | 0 |
+| 2 | on | 41.8 | 60.6 | 11 |
+| 2 | sampled (10%) | 34.9 | 49.7 | 5 |
+
+Honest reading: the first run showed about **5 ms** per request; in the second run the
+difference was smaller than the run-to-run noise of this machine. Either way it is a few
+milliseconds, against seconds for one call to a real model. Sampling 10% roughly halved the
+exports; what remains is mostly metrics, which are not sampled.
+
+### Limits, plainly
+
+- Docker Hub is not reachable from the machine that wrote this example. So the tests ran the
+  **fake model** and an **OTLP sink** instead of `ollama/ollama`, the collector and Jaeger, and the
+  images were built on a workspace-only base image that already held the pinned packages. Your
+  Dockerfiles and `compose.yaml` are unchanged by that.
+- `compose.yaml` uses `:latest` for ollama, the collector and Jaeger, with a comment to pin the
+  versions you test. The collector configuration was not run here.
+- The secret file is mounted with its file permissions (0644, so user 10001 can read it): other
+  users on the same host can read it too. Docker Swarm or Kubernetes secrets do better.
+- The fake model's token counts are invented (characters / 4).
+
+### Try it
+
+```bash
+cd example_25
+python3 make_secret.py                    # secrets/mcp_token.txt + your API key (shown once)
+cp .env_sample .env                        # put the printed AGENT_API_KEY_SHA256=... line in .env
+docker compose up -d --build              # the first start downloads the model: be patient
+docker compose ps
+curl -s localhost:8000/health/ready
+curl -s localhost:8000/v1/ask -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
+     -d '{"message": "Where is my order ORD-100003?"}'
+docker compose logs agent-api mcp-server | grep <request_id>
+# traces: http://localhost:16686 (service agent-api)
+
+# without Ollama: the fake model and the OTLP sink
+docker compose -f compose.yaml -f compose.test.yaml up -d --build
+python3 measure_tracing.py --requests 300
+docker compose down
+```
+
+To do on your machine: the first `docker compose up` with the real `ollama/ollama`, the Jaeger
+UI, and the drills against a real model (the slow-model drill then needs no fake: a large prompt
+on a CPU is slow enough).
+
+### Tests
+
+```bash
+pip install -r services/agent_api/requirements.txt -r services/mcp_server/requirements.txt pytest
+python3 -m pytest -q          # 61 passed (about 3 minutes; Docker tests skipped without Docker)
+```
+
+| File | Tests | What |
+|---|---|---|
+| `tests/test_services.py` | 18 | end to end in-process, 401/422/503, readiness, mcp-server's door, settings fail fast, secret files |
+| `tests/test_logs.py` | 15 | one request id across services, access lines, unsafe ids, JSON shape, redaction |
+| `tests/test_tracing.py` | 8 | one trace through both services, GenAI attributes, privacy, opt-in preview, incoming traceparent, error spans, trace id in logs, metrics |
+| `tests/test_compose.py` | 7 | the real stack: health, start order, hardening, secret only a file, JSON logs across containers, published ports |
+| `tests/test_drills.py` | 7 | the failure drills above, measured (`-s` prints the numbers) |
+| `tests/test_otel_compose.py` | 6 | traces and metrics from the real containers, graceful flush, hard-kill loss, no customer text |
+
 ---
 
 ## How to Add Your Own Tool
@@ -4190,7 +4446,7 @@ the new tool automatically, because all agents share one registry.
 | 22 | Advanced RAG | hybrid search (BM25 + vectors), reranking, query rewriting, retrieval eval (recall@k) | done |
 | 23 | Multi-Agent Collaboration Patterns | handoffs, writer-reviewer (critic), debate; compared with example 10's supervisor | done |
 | 24 | Code-Executing Data Agent | an agent that writes and runs pandas code in a sandbox, resource limits, result validation | done |
-| 25 | Deployment | Docker Compose (Ollama + MCP server + agent API), config, health checks, structured logs, OpenTelemetry | planned |
+| 25 | Deployment | Docker Compose (Ollama + MCP server + agent API), config, health checks, structured logs, OpenTelemetry | done |
 | 26 | Capstone: ShopEasy AI Support Platform | everything from 01-25 in one system: API, MCP tools, memory, guardrails, eval, deployment | planned |
 
 ---

@@ -1,0 +1,32 @@
+# TEST override: the fake model server instead of Ollama (no download, no GPU, no Docker Hub).
+#   docker compose -f compose.yaml -f compose.test.yaml up -d --build
+services:
+  ollama:
+    image: shopeasy-fake-llm:test
+    build: testing/fake_llm
+    volumes: !reset []
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:11434/api/tags', timeout=2)"]
+      interval: 2s
+      retries: 15
+
+  model-pull:
+    image: shopeasy-fake-llm:test
+    environment: !reset {}
+    entrypoint: ["python", "-c", "print('fake model: nothing to pull')"]
+
+  agent-api:
+    environment:
+      AGENT_MODEL_TIMEOUT_SECONDS: "3"      # the slow-model drill should not wait 60 s
+      OTEL_METRIC_EXPORT_INTERVAL: "2000"
+
+  otel-collector:                           # the OTLP sink: keeps what it receives, for the tests
+    image: shopeasy-otel-sink:test
+    build: testing/otel_sink
+    command: !reset []
+    volumes: !reset []
+    depends_on: !reset []
+
+  jaeger:                                   # not needed for the tests: the same idle sink
+    image: shopeasy-otel-sink:test
+    ports: !reset []

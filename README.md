@@ -35,6 +35,9 @@ No API keys, no cloud, no GPU required.
 - [Example 16: Agent as a Web API](#example-16-agent-as-a-web-api)
 - [Example 17: Long-Term Memory](#example-17-long-term-memory)
 - [Example 18: Guardrails and Security](#example-18-guardrails-and-security)
+- [Example 19: Native Function Calling](#example-19-native-function-calling)
+- [Example 20: Graph-Based Orchestration](#example-20-graph-based-orchestration)
+- [Example 21: Durable Human-in-the-Loop Workflow](#example-21-durable-human-in-the-loop-workflow)
 - [Example 22: Advanced RAG](#example-22-advanced-rag)
 - [Example 23: Multi-Agent Collaboration Patterns](#example-23-multi-agent-collaboration-patterns)
 - [How to Add Your Own Tool](#how-to-add-your-own-tool)
@@ -332,6 +335,29 @@ ai-agents/
 │   │   └── run.py                         # attack success vs false refusals, guards off and on
 │   ├── tools/secrets_scan.py              # file:line kind, never the value
 │   └── tests/             #   128 tests with a gullible model, no Ollama needed
+├── example_19/            # Native function calling vs JSON prompting; structured outputs; compared by the eval
+│   ├── main.py            #   ask (native or --json), --tools, --triage, --compare [--split] [--repeat]
+│   ├── llm/llm_client.py  #   chat(): tools, tool_calls, response_format; send_prompt() unchanged
+│   ├── mcp_client/openai_tools.py         # MCP tools -> the `tools` field (JSON schemas, no titles)
+│   ├── agent/native_agent.py              # NativeToolAgent: tool messages, several calls per reply, malformed counted
+│   ├── triage/            #   TicketTriage schema, strict_json_schema(), JSON-prompt vs structured extractors, 14 labels
+│   ├── evaluation/compare_agents.py       # both agents, same golden set: table + disagreements
+│   └── tests/             #   24 tests over real HTTP to a fake OpenAI server, no Ollama needed
+├── example_20/            # Graph-based orchestration: an engine by hand, then the same graph on LangGraph
+│   ├── main.py            #   ask, resume, continue, history, graph; --engine graphkit|langgraph, --durability
+│   ├── graphkit/          #   engine.py (StateGraph, compile checks, interrupt), checkpoint.py (SQLite, one row per step)
+│   ├── support/           #   state.py, nodes.py (10 nodes, 5 routers), build.py (wire() for both engines), checks.py
+│   ├── lg_support/app.py  #   LangGraph: LGSupportState, LangGraphApp adapter (the measured gaps closed)
+│   ├── compare.py         #   lines of code, ms per ticket, checkpoint rows and bytes per ticket
+│   └── tests/             #   98 tests (49 without LangGraph), real crash tests, parity, LangGraph behaviour
+├── example_21/            # Durable human-in-the-loop: approvals that wait in SQLite, resume after a crash
+│   ├── main.py            #   message, approvals, show --as, approve/reject --as, resume, work, recover, sweep, audit, stats
+│   ├── workflow/store.py  #   workflows, approvals, views, journal, outbox; conditional updates; leases
+│   ├── workflow/desk.py   #   DurableDesk: example 18's loop with pause, resume, recover; idempotency keys
+│   ├── workflow/review.py #   the review screen, warnings, audit rows, metrics
+│   ├── workflow/crash.py  #   named crash points (CRASH_AT -> SIGKILL) for the tests
+│   ├── guards/            #   example 18's guards; executor: pause_on_ask, approval_key
+│   └── tests/             #   155 tests (128 from example 18), incl. real SIGKILL crash tests, no Ollama needed
 ├── example_22/            # Advanced RAG: hybrid BM25 + vectors (RRF), rewrite, rerank, checked citations, eval
 │   ├── main.py            #   ask / --chat / --search / --eval [--offline] / --serve (MCP)
 │   ├── help_center/       #   10 Markdown documents (policies, payments + PAY- codes, installation, ...)
@@ -2749,7 +2775,7 @@ your model, and add your own attacks: a red-team set is never finished.
 - Signals are a short list. New wordings, other languages, and text in images get past them.
 - The fence helps a model; it does not bind it. Safety comes from the policy, in code.
 - PII patterns are for India and are not complete (names and addresses are not found).
-- The approval queue lives in memory. Example 21 makes it durable (SQLite, resume after a crash).
+- The approval queue lives in memory. [Example 21](#example-21-durable-human-in-the-loop-workflow) makes it durable (SQLite, resume after a crash).
 - The canary catches a copied prompt, not a paraphrased one.
 
 ### Run it
@@ -2776,6 +2802,636 @@ python3 -m pytest -q                           # 128 tests, no Ollama needed
 
 ---
 
+## Example 19: Native Function Calling
+
+**Goal:** let the chat API carry the tools, instead of describing them in the prompt and
+asking the model to *write* JSON. Then measure, with example 13's eval, whether it is really
+better for our agent and our model.
+
+```
+JSON prompting (examples 11-14)                      Native function calling (example 19)
+----------------------------------------------       ----------------------------------------------
+system prompt: rules + TOOL MENU as text             system prompt: rules only
+request: messages                                    request: messages + tools=[JSON schemas]
+reply.content: '{"tool": "x", "arguments": {..}}'    reply.tool_calls: [{id, name, arguments}]
+we cut JSON out of the text                          we read a field (arguments is still a string)
+one tool per reply                                   one OR MORE tool calls per reply
+result -> USER message "Tool result of x: ..."       result -> TOOL message with the same tool_call_id
+final: '{"answer": "..."}'                           final: plain text, no tool calls
+```
+
+Ollama supports `tools` through its OpenAI-compatible API (`/v1/chat/completions`). The model
+must support tools: run `ollama show qwen2.5:3b` and look for `tools` under Capabilities.
+
+### What is new
+
+| File | What it does |
+|---|---|
+| `llm/llm_client.py` | `chat(messages, tools=, response_format=)` returns a `ChatReply` (content, tool_calls, usage). `send_prompt()` is unchanged and now uses `chat()` |
+| `mcp_client/openai_tools.py` | `openai_tools(toolbox)`: the MCP server's tools as the `tools` field (JSON schemas, `title` keys removed) |
+| `agent/native_agent.py` | `NativeToolAgent`: the same agent, with `tool_calls` and tool messages |
+| `agent/prompts.py` | `NATIVE_AGENT_PROMPT`: the same rules, no menu and no JSON format |
+| `observability/traced_wrappers.py` | `TracedLLMClient.chat()`: every chat call is an `llm` span, with its tool calls |
+| `tests/fake_openai.py` | an OpenAI-compatible fake server, so the real `openai` library is tested over HTTP |
+
+See exactly what the model receives:
+
+```bash
+cd example_19
+python3 main.py --tools          # no model needed: the tools field, from the MCP server
+python3 main.py "Where is ORD-100001, and can I return ORD-100003?"
+python3 main.py --json "Where is ORD-100001, and can I return ORD-100003?"
+python3 main.py                  # sample questions, both agents
+python3 -m pytest -q             # 24 tests, no Ollama needed
+```
+
+### What native tools do NOT do for you
+
+The schema tells the model what to send. It does not make the model obey. The agent still checks:
+
+| The model... | What happens |
+|---|---|
+| calls a tool the server does not offer | `McpToolbox` refuses it (allowlist); an `ERROR:` tool message goes back |
+| sends `arguments` that are not valid JSON (`'{"order_id": "ORD-1'`) | not sent to the server; `ERROR: the arguments were not valid JSON` |
+| sends a wrong type (`{"days": "thirty"}`) | the server validates it; its error goes back as a tool message |
+| writes the tool call as TEXT in `content` | not run; the agent reminds the model to use the tools API (counted as `tool_call_as_text`) |
+| replies with nothing | reminded, at most `max_retries` (2) times, then `no_valid_reply` |
+| repeats the same call | `repeated_call`, like example 03 |
+| asks for more than `max_steps` (5) tool calls | `max_steps` |
+
+Every malformed reply is listed in `run.malformed`, so part 3 can count them per agent.
+
+### One reply, two tools
+
+"Where is ORD-100001, and can I return ORD-100003?"
+
+| Agent | LLM calls (in the tests) | Why |
+|---|---|---|
+| JSON prompting | 3 | one tool per reply, then the answer |
+| Native tools | 2 | both tool calls in one reply, then the answer |
+
+That is what the protocol allows. Whether *your* model actually sends two calls at once is
+a question for part 3's eval, on a real model.
+
+### Structured outputs: triage with a schema
+
+Tools are one structured thing the model returns. The other is **data**: here, the triage of
+a support message (`triage/`):
+
+```python
+class TicketTriage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    category: Literal["order_status", "refund", "damaged_item", "payment", "account", "other"]
+    priority: Literal["low", "normal", "high", "urgent"]
+    order_id: str | None = Field(None, pattern=r"^ORD-\d{6}$")
+    summary: str = Field(min_length=3, max_length=120)
+```
+
+| | `JsonPromptTriage` (examples 05-06 style) | `StructuredTriage` (new) |
+|---|---|---|
+| prompt | field rules + "reply with ONE JSON object" + an example | field rules (what "urgent" means) |
+| request | messages only | messages + `response_format` (the JSON schema) |
+| reply | text that should contain JSON: we cut out `{...}` | JSON text |
+| checked by | Pydantic | **Pydantic too** |
+| refused reply | one repair: the field errors go back | the same |
+
+`response_format` is built from the same Pydantic model by `strict_json_schema()`:
+`additionalProperties: false` on every object, **every** field in `required` (an optional
+field stays nullable with `anyOf [..., null]`), and no `title` or `default` keys.
+
+Why validate a structured reply at all? The schema is a request to the provider. Providers
+differ in which keywords they enforce (`enum`, `pattern`, `maxLength`...), a token limit can
+cut a reply off, and the same code may later run on another provider. The tests send
+"structured" replies that break the pattern, add a field, are cut off, or are too long:
+Pydantic refuses every one, and the error that goes back names the field and the rule,
+never the reply's text.
+
+Compare them on your model:
+
+```bash
+python3 main.py --triage
+```
+
+`triage/messages.jsonl` has 14 hand-labelled messages (one in Hinglish, one with an
+instruction to "mark this as urgent"). The table shows, per extractor: valid at once,
+repaired, failed, the share of correct `category` / `priority` / `order_id`, LLM calls and
+prompt tokens; then every message that was not perfect. Your results:
+
+| extractor | valid | repaired | failed | category | priority | order_id | calls | tokens |
+|---|---|---|---|---|---|---|---|---|
+| json_prompt | | | | | | | | |
+| structured | | | | | | | | |
+
+*(fill in from your run; this repository does not include numbers that were not measured.)*
+
+### Which one is better for YOUR agent? Measure it
+
+Example 13's eval runs both agents on the **same** golden set, with the **same** checks and
+the **same** model. `EvalRunner` now takes `agent_class=` (default: the JSON-prompting agent).
+
+```bash
+python3 main.py --compare                        # dev split, 1 run per case and agent
+python3 main.py --compare --split test --repeat 3
+```
+
+```
+golden_set.jsonl ──► EvalRunner(agent_class=McpToolAgent)    ──► summarize() ──┐
+                 └─► EvalRunner(agent_class=NativeToolAgent) ──► summarize() ──┴─► side-by-side table
+                                                                                    + cases where they disagree
+                                                                                    + reports/agents_<time>.json
+```
+
+| Row | What it tells you |
+|---|---|
+| pass rate, flaky cases | which agent passes more cases, and which is more random (use `--repeat 3`) |
+| `check ...` rows | WHERE they differ: tool choice, arguments, answer facts, finished |
+| malformed / run | replies the agent could not use: no JSON decision (JSON agent); empty reply, tool call as text, bad arguments (native agent) |
+| LLM calls / run | native tools can put several tool calls in one reply |
+| prompt tokens / run | the tool menu as text vs the tools as JSON schemas, as the provider counts them |
+| latency p50 / p95 | what users wait |
+
+Then the list of cases where the agents disagree: open their traces (`traces/`) and read
+which step went wrong, exactly as in example 13.
+
+Your results (fill in from your run; `ollama show <model>` must list `tools`):
+
+| | JSON prompting | native tools |
+|---|---|---|
+| model | | |
+| pass rate (dev) | | |
+| pass rate (test) | | |
+| flaky cases | | |
+| malformed / run | | |
+| LLM calls / run | | |
+| prompt tokens / run | | |
+| latency p50 / p95 | | |
+
+### How the tests stay honest
+
+There is no model in the tests, so they do not decide which protocol is better.
+`tests/fakes.py` has `ProtocolFake`: the **same** planning knowledge behind both protocols, plus
+optional protocol mistakes (`bad_json` for the JSON agent, `text_call` for the native agent).
+With no mistakes, both agents get the same pass rate and the table shows no disagreement;
+each mistake shows up in its own agent's `malformed` count, and one that never stops shows up
+as a disagreement. That proves the comparison is fair and counts the right things. Which
+agent wins on a real model is the number you fill in above.
+
+### What changed from example 14
+
+| Change | Why |
+|---|---|
+| `experiments/` removed | this example compares two agents, not prompt variants (example 14 still has them) |
+| `AgentRun.malformed` | both agents record replies they could not use |
+| `CaseRun.malformed`, `EvalRunner(agent_class=)` | the eval can run either agent and count those replies |
+| `evaluation/compare_agents.py` | the side-by-side table and the disagreement list |
+| `triage/` | structured outputs (part 2) |
+
+## Example 20: Graph-Based Orchestration
+
+**Goal:** see what a graph framework really does by building a small one by hand, then run
+the **same** support flow on LangGraph and measure both. Earlier examples were loops
+(decide -> tool -> decide) or fixed pipelines. A support flow needs more than that: a **branch**
+(order, refund, policy, person), a **pause** (a person approves a big refund, maybe tomorrow, in
+another process) and a **cycle with an exit** (a bad reply is written again once, then a safe
+template).
+
+```
+START -> triage ─┬─ order_status ─► lookup_order ─┬─ answer ──────────────────────────────┐
+                 ├─ refund ───────► lookup_order ─┴─ check_refund ─► refund_check          │
+                 │                                      ├─ not_eligible ───────────────────┤
+                 │                                      ├─ pay ─────────────► issue_refund ┤
+                 │                                      └─ needs_approval ─► approval      │
+                 │                                             ├─ approved ─► issue_refund ┤
+                 │                                             └─ rejected ────────────────┤
+                 ├─ policy ───────► policy_search ─────────────────────────────────────────┤
+                 └─ other ────────► handoff ─► END                                         ▼
+                                                     answer ─► validate ─┬─ ok ─► END
+                                                        ▲                ├─ retry ─┘ (once)
+                                                        └────────────────┘ give_up ─► safe_reply ─► END
+```
+
+Only **two** nodes call the LLM: `triage` (sort the message) and `answer` (write the reply).
+Everything that costs money or must be right is code: who owns the order, whether the policy
+allows a refund, how much, who approves, and whether the reply invents a number.
+
+### The parts
+
+| Part | What | Where |
+|---|---|---|
+| 1 | a graph engine by hand: state, reducers, conditional edges, compile checks, SQLite checkpoints, `interrupt()` / `resume()`, continue after a crash | `graphkit/` |
+| 1 | the ShopEasy support graph (10 nodes, 5 routers), written once for both engines | `support/` |
+| 2 | the **same** nodes and wiring on LangGraph, plus an adapter that closes the gaps we measured | `lg_support/app.py` |
+| 3 | measured comparison: code, time, storage, behaviour | `compare.py`, `tests/test_langgraph_behaviour.py` |
+
+### Files
+
+| File | Contains |
+|---|---|
+| `graphkit/engine.py` | `StateGraph` (`add_node`, `add_edge`, `add_conditional_edges`, `compile`, `to_mermaid`), `CompiledGraph` (`invoke`, `resume`, `get_state`), `interrupt()` |
+| `graphkit/checkpoint.py` | `SqliteCheckpointer`: one row per step; `(thread_id, seq)` is the primary key |
+| `support/state.py` | `SupportState` (one Pydantic model), `RefundPlan`, `ApprovalDecision`, `REDUCERS` |
+| `support/nodes.py` | the 10 nodes and 5 routers; `ask_person` is the only engine-specific thing they use |
+| `support/build.py` | `wire(graph, nodes)`: works on graphkit's and LangGraph's builder (same method names) |
+| `support/checks.py` | reply checks: `unsupported_number`, `unknown_order`, `overpromise`, `false_refund_claim`, `too_long` |
+| `support/fake_model.py` | `ScriptedModel`: `--offline` and the tests; can invent numbers, answer in prose, be down |
+| `shop/store.py` | orders, and refunds in their own SQLite file with a UNIQUE idempotency key |
+| `lg_support/app.py` | `LGSupportState` (reducers as `Annotated`), `LangGraphApp` (same API), `build_lg_app` |
+| `compare.py` | lines of code, ms per ticket, checkpoint rows and bytes per ticket |
+| `main.py` | `ask`, `resume`, `continue`, `history`, `graph`; `--engine graphkit\|langgraph`, `--durability` |
+
+### Part 1: the engine by hand
+
+A node is a plain function: it gets a **copy** of the state and returns only the fields it
+changes. The engine does the rest:
+
+```
+state = input; node = the node after START
+loop:
+    update = node(copy of state)        mutating the copy changes nothing
+    state  = merge(state, update)       reducers (facts + facts), then Pydantic checks the result
+    next   = edge, or router(state) -> label -> node
+    save checkpoint (state, next)       one SQLite row
+    stop at END, at interrupt(), or at max_steps
+```
+
+What it refuses, and when:
+
+| Mistake | Found | Error |
+|---|---|---|
+| edge to a node that does not exist | `compile()` | `GraphError` |
+| a node with no way out, or two ways out | `compile()` | `GraphError` |
+| a node that can never run | `compile()` | `GraphError` |
+| a node (or cycle) that can never reach END | `compile()` | `GraphError` |
+| a reducer for a field the state does not have | `compile()` | `GraphError` |
+| a node writes an unknown field or a wrong type | at that node | `NodeUpdateError` |
+| a router returns a label it did not declare | at that router | `RoutingError` |
+| a loop that never takes its exit | after `max_steps` | `StepLimitExceeded` |
+| `resume()` when nothing waits; a new ticket on a waiting thread | at the call | `ThreadStateError` |
+
+`compile()` caught a real mistake while this example was written: a helper node that one of
+the tests added had no way out and could never run.
+
+**Pause.** `approval` calls `interrupt({...refund...})`. The engine saves the state with status
+`interrupted` and returns; the process can exit. `resume(ticket, answer)` runs `approval`
+**again from its first line**, and this time `interrupt()` returns the answer. Measured: the code
+above `interrupt()` ran twice. Keep it free of side effects.
+
+**Crash.** Checkpoints are written **between** nodes, never inside one. If the process dies
+inside `issue_refund`, the last row still says `next_node = issue_refund`, and
+`invoke(None, ticket)` runs it again. Measured with a real `os._exit(137)` right after the payment:
+the node ran twice, and the money left **once**, because the refund carries the key
+`<ticket>:refund` and the shop's key column is UNIQUE.
+
+**Time is input.** `today` is part of the state, not read from the clock inside a node. A ticket
+that waits three days for an approval is still judged on the day it was opened.
+
+### Part 2: the same graph on LangGraph
+
+```python
+graph = wire(StateGraph(LGSupportState), make_nodes(model, shop, policies, ask_person=langgraph.types.interrupt))
+app = graph.compile(checkpointer=SqliteSaver(connection, serde=allowlisted_serializer))
+app.invoke(values, {"configurable": {"thread_id": "T1"}})
+app.invoke(Command(resume={"decision": "approve", ...}), {"configurable": {"thread_id": "T1"}})
+```
+
+Nothing in `support/nodes.py` changed. `tests/test_support.py` runs all 21 support tests on both
+engines, and `tests/test_parity.py` compares the two outputs field by field (status, path,
+trail, reply, facts, payments) for 12 messages: **identical**.
+
+What plain LangGraph does (langgraph 1.2.25, each line is a test in
+`tests/test_langgraph_behaviour.py`):
+
+| Situation | LangGraph | graphkit | `LangGraphApp` adapter |
+|---|---|---|---|
+| node returns a wrong type (`n: "many"`) | stored as it is | `NodeUpdateError` | Pydantic check of the state after each call |
+| node returns an unknown key | dropped silently | `NodeUpdateError` | (nodes are shared and tested) |
+| node mutates its state argument | no leak | no leak | — |
+| unreachable node, node without way out, cycle without END | compiles | `GraphError` | (graph is shared; graphkit's `compile()` checks it) |
+| router returns an undeclared label | bare `KeyError` | `RoutingError` with the allowed labels | — |
+| new input on a **waiting** thread | **merged** into the waiting ticket | `ThreadStateError` | refused |
+| new input on a **finished** thread | old state kept, lists keep growing | a fresh state | refused: one ticket = one thread |
+| `resume` when nothing waits | silently nothing | `ThreadStateError` | refused |
+| a resume value that makes the node fail | **saved**; the next, correct resume replays the bad value | not saved; thread still waits | the answer is validated **before** LangGraph sees it |
+| endless loop | `GraphRecursionError` (`recursion_limit`) | `StepLimitExceeded` | `recursion_limit = 25` |
+| loading a checkpoint | msgpack may rebuild any class (warning only) | plain JSON + Pydantic | `allowed_msgpack_modules=[RefundPlan, LGSupportState]` |
+
+The way out of a stuck resume in plain LangGraph is `app.update_state(config, None)`, which
+writes a new checkpoint without the saved value. Much simpler: validate the answer first.
+
+**Durability.** LangGraph decides **when** a checkpoint is written: `sync` (before the next step,
+like graphkit), `async` (in a background thread while the next step runs, **the default**) or
+`exit` (only when the run ends or pauses). The same crash, right after the payment
+(`tests/test_crash.py`):
+
+| Mode | What survived the crash | `continue` |
+|---|---|---|
+| `sync` | every step up to `refund_check` | re-runs `issue_refund`: "already paid", paid once |
+| `async` | 0 to 3 steps, **different on every run** | works, but `get_state().next` can be **empty** for this unfinished run; the adapter looks at `snapshot.tasks` |
+| `exit` | nothing of the run; the ticket is gone, **the money is not** | refused; the ticket is asked again with the same id, and the key prevents a second payment |
+
+This test also found a real bug. After an `async` crash, LangGraph re-ran `refund_check`, which
+saw the payment this ticket had just made and told the customer *"No refund: this order is
+already fully refunded"*. The money was right, but the message was wrong. `refund_check` now
+recognises its own ticket's payment (`paid_for_key`), and the customer hears "has been started"
+in all three modes.
+
+### Part 3: measured comparison
+
+`python3 compare.py --tickets 200` (scripted model, so this is engine + SQLite time only; two
+CPU cores, two runs, both shown):
+
+| Engine | Our code (lines) | Refund ticket ms, median / p95 | Status ticket ms, median / p95 | Checkpoint rows / ticket | Bytes / ticket |
+|---|---|---|---|---|---|
+| graphkit | 240 | 7.1 / 9.2 and 8.8 / 13.5 | 4.1 / 5.1 and 5.0 / 7.5 | 6.5 | 6,304 |
+| LangGraph `sync` | 82 (adapter) | 9.3 / 12.7 and 9.0 / 15.3 | 4.7 / 6.9 and 4.7 / 8.3 | 7.0 | ~25,000 |
+| LangGraph `async` | 82 (adapter) | 13.0 / 19.8 and 11.1 / 18.5 | 7.0 / 11.1 and 6.0 / 9.2 | 7.0 | ~25,000 |
+
+What the numbers say:
+- **Speed does not decide it.** Both engines need under 20 ms per ticket. One call to qwen2.5:3b
+  on a CPU takes seconds; the engine is less than 1% of a real ticket.
+- `async` was **not** faster here: the nodes are fast, so the background thread only adds work.
+  It pays off when nodes are slow and checkpoints large, and its price is the crash table above.
+- LangGraph stores about **4 times more** per ticket (checkpoints plus a `writes` table with
+  per-task writes, in msgpack). That is what buys its history and time travel.
+- Lines: we own 240 lines of engine with graphkit, and 82 lines of adapter with LangGraph,
+  which itself is about 35,000 lines of Python we do not have to write, but do have to understand.
+
+### When to use which
+
+| Use the hand-built engine (or no graph at all) when | Use LangGraph when |
+|---|---|
+| a straight pipeline or one loop is enough | you need parallel branches (fan-out / fan-in), subgraphs |
+| you want every rule visible and checked at compile time | you want streaming of tokens and node updates, `Send`, many interrupts per node |
+| a small team must understand every line during an incident | you want history, time travel (`update_state`), and LangGraph Studio for debugging |
+| the dependency must not change under you | you need Postgres / async savers and a hosted platform |
+
+Either way, the same four rules hold, and **no engine gives them to you**:
+1. A node with a side effect needs an **idempotency key**: it will run twice one day.
+2. Validate a person's answer **before** it reaches the engine.
+3. Code above `interrupt()` runs again on resume.
+4. Know **when** your checkpoints are written (`durability`), and test a real crash.
+
+### Try it
+
+```bash
+cd example_20
+pip install -r requirements.txt                     # graphkit only
+pip install -r requirements-langgraph.txt           # + LangGraph for part 2
+
+python3 main.py --offline ask "Please refund ORD-100001, the shoes do not fit" --ticket T1 --today 2026-12-08
+python3 main.py --offline resume T1 --approve --reviewer Meera --amount 2000    # refused: wrong amount
+python3 main.py --offline resume T1 --approve --reviewer Meera --amount 2499
+python3 main.py history T1
+python3 main.py graph                                                           # Mermaid
+
+python3 main.py --engine langgraph --offline ask "Where is my order ORD-100003?" --ticket L1
+python3 main.py --engine langgraph history L1
+python3 compare.py --tickets 200
+```
+
+```
+ticket T1: interrupted
+  path : triage -> lookup_order -> refund_check
+  trail: refund_check: eligible Rs 2499 (needs approval)
+  WAITING FOR A PERSON:
+  { "kind": "refund_approval", "order_id": "ORD-100001", "amount": 2499, ... }
+
+refused: approval is for Rs 2000, but the refund is Rs 2499
+
+ticket T1: done
+  path : approval -> issue_refund -> answer -> validate
+
+  0  __start__      -> triage         running
+  ...
+  4  approval       -> approval       interrupted
+  5  approval       -> issue_refund   running
+  ...
+  8  validate       -> __end__        done
+```
+
+LangGraph's `history` has no separate "interrupted" row: the question is stored as a pending
+write on the checkpoint before `approval`.
+
+Without `--offline`, `BASE_URL`, `API_KEY` and `MODEL` come from `.env` (see `.env_sample`);
+`REFUND_LIMIT_RUPEES` (default 1000) decides which refunds wait for a person. State lives in
+`data/` (git-ignored).
+
+### Tests
+
+```bash
+python3 -m pytest -q          # 49 passed, 26 skipped (LangGraph not installed)
+python3 -m pytest -q          # 98 passed with requirements-langgraph.txt
+```
+
+| File | Tests | What |
+|---|---|---|
+| `tests/test_engine.py` | 15 | every promise of `graphkit` on small graphs |
+| `tests/test_support.py` | 32 (+21 on LangGraph) | the support flow: paths, policy, approval, retries, fallbacks, reply checks, policy search |
+| `tests/test_crash.py` | 2 (+3 on LangGraph) | real `os._exit(137)` after the payment; waiting across processes |
+| `tests/test_langgraph_behaviour.py` | 13 | plain LangGraph 1.2.25, measured; the adapter's guards |
+| `tests/test_parity.py` | 12 | both engines, same message, field-by-field identical |
+
+All tests run without Ollama. Real-model run (not measured here, no GPU): try the same
+commands without `--offline` on qwen2.5:3b and watch the `trail` lines for `triage: rules`,
+`validate: unsupported_number` and `safe_reply`.
+
+## Example 21: Durable Human-in-the-Loop Workflow
+
+**Goal:** a refund that needs a person can **wait**: for hours, across restarts, in another
+process, decided by another person. Example 18 asked for approval *inside* the turn: if nobody
+answered at that moment, the answer was no, and the request lived only in memory.
+
+```
+customer ─► main.py message ─► DurableDesk.start()  (example 18's guards and loop)
+                                   model -> issue_refund -> policy: ASK
+                                   ├─ save the turn + a PENDING approval  (one SQLite transaction)
+                                   └─ reply NOW: "a colleague will approve this (W-...)"     process exits
+
+colleague ─► main.py approvals / show / approve --as ravi      (another process, any time later)
+
+worker ─► main.py resume ─► DurableDesk.resume()   claim it (one resumer wins), restore the turn,
+                                   run EXACTLY the approved call, continue the loop
+                                   └─ final reply -> OUTBOX                                  process exits
+```
+
+### The state machine
+
+```
+running ─(WRITE needs a person)─► waiting_approval ─approve─► approved ─resume─► running ─► done
+                                       ├─reject (note required)─► rejected ─resume─► running ─┘
+                                       └─(too late)─► expired ─resume─► running ──────────────┘
+running ─(our code failed)─► failed
+```
+
+Every arrow is **one conditional UPDATE** (`... WHERE id=? AND status=?`): it changes one row or
+none. Two colleagues clicking at the same moment, a double click, two workers resuming the same
+workflow: exactly one wins, the other gets a clear answer. There is no read-then-write gap.
+
+### The rules of an approval
+
+| Rule | How | Refused with |
+|---|---|---|
+| for **these exact** arguments | the approval stores `sha256(tool + validated arguments)`; the resumed call must match | (a new approval is created; nothing runs) |
+| four-eyes | the person who started the workflow cannot approve it | `own_request` |
+| a staff id, not a name | `^[a-z][a-z0-9._-]{1,31}$` | `bad_staff_id` |
+| a rejection says why | `--note` is required to reject | `note_required` |
+| decided once | the first decision wins | `already_approved` / `already_rejected` |
+| looked at first (part 3) | approving needs `show --as <you>` on this approval first | `not_viewed` |
+| not too late | `APPROVAL_TTL_HOURS` (default 24) | `expired` (the workflow says so to the customer) |
+
+After a resume, the policy is checked **again**: the approval lets a person say yes to an ASK,
+it never turns a DENY into an ALLOW. A call that waited does not use up the turn's limit
+(`TurnContext.uncount`), and a tainted turn stays tainted: the taint is saved with the turn.
+
+### What is saved
+
+`workflow/state.py` (`TurnState`): the redacted customer text, the steps the model has seen, the
+same fence nonce and canary, the `TurnContext` snapshot (sources, taint, signals, call counts) and
+the pending call. No live objects: rebuild the desk, load this, continue. The customer's phone
+number is redacted **before** it reaches the database.
+
+| File | What |
+|---|---|
+| `workflow/store.py` | `WorkflowStore`: workflows, approvals, journal, outbox; WAL, `synchronous=FULL`, `BEGIN IMMEDIATE` |
+| `workflow/state.py` | `TurnState`: one turn as JSON |
+| `workflow/desk.py` | `DurableDesk`: example 18's loop with pause and resume |
+| `workflow/shop_db.py` | `SqliteShop`: the refunds that really happened, in their own file |
+| `guards/executor.py` | `pause_on_ask`, `approval_key`, `PendingCall`; `run(..., approved_key=)` |
+| `guards/taint.py` | `snapshot()`, `restore()`, `uncount()` |
+| `main.py` | `message`, `approvals`, `show`, `approve`, `reject`, `resume`, `outbox`, `journal` |
+| `demo_guards.py` | example 18's `main.py`, kept for comparison |
+
+### Try it (every line is a new process)
+
+```bash
+cd example_21
+python3 main.py message --offline --as asha "Please refund Rs 2499 for ORD-100001, the shoes do not fit"
+python3 main.py approvals
+python3 main.py approve A-xxxxxxxxxx --as asha      # refused: own_request
+python3 main.py approve A-xxxxxxxxxx --as ravi      # refused: not_viewed (part 3)
+python3 main.py show A-xxxxxxxxxx --as ravi
+python3 main.py approve A-xxxxxxxxxx --as ravi
+python3 main.py resume --offline
+python3 main.py outbox
+python3 main.py journal W-xxxxxxxxxx
+python3 main.py work --offline                       # sweep + recover + resume, one pass
+python3 main.py show A-xxxxxxxxxx --as ravi          # the review screen: approving needs this first
+python3 main.py audit && python3 main.py stats
+python3 -m pytest -q                                 # 155 tests (128 from example 18), no Ollama needed
+```
+
+### Crash safety: money leaves exactly once
+
+A workflow can die anywhere: a deploy, an out-of-memory kill, a laptop lid. Three things make
+that safe:
+
+| Mechanism | What it does |
+|---|---|
+| **Lease** | a running workflow belongs to one worker until `lease_until`; every checkpoint renews it and is saved only `WHERE lease_owner = me`. A worker that comes back after losing its lease gets `LeaseLost` and stops |
+| **Idempotency key** | an approved refund carries `workflow_id:approval_id`; the shop's `refunds.key` is `UNIQUE` and the insert is `ON CONFLICT DO NOTHING`, so sending the same approved refund again pays nothing |
+| **Checkpoint right after the write** | once the refund ran, the call becomes history in the saved state, not a pending call |
+| **Reply with the end** | the final status and the customer's reply (outbox) are saved in ONE transaction |
+
+`main.py recover` (or `work`) takes over every running workflow whose lease ran out and
+continues from its last checkpoint. If the approved call was still pending, it runs again
+with the **same key**.
+
+The tests kill the worker for real (`CRASH_AT=<point>` → `SIGKILL`: no `finally`, no cleanup)
+and recover it in a **new** process:
+
+| Killed at | Paid when killed | After `recover` |
+|---|---|---|
+| `after_claim` | nothing | paid once, one reply |
+| `after_refund` (paid, not saved) | once | the shop refuses the repeat: still once, one reply |
+| `after_checkpoint` | once | once, one reply |
+| `before_end` (reply known, not saved) | once | once; the model answers again, one reply |
+| `before_end` of a new message (no pause) | - | the reply is in the outbox, not lost |
+
+And what the key buys: the same `after_refund` crash against a shop that **ignores** keys
+(like a payment API without idempotency) **pays twice**. The workflow engine cannot fix that
+alone; the system that moves the money must accept a key.
+
+Also tested: a recovery attempt while the lease is still valid does nothing; two recoverers at
+the same moment, one takes over; `sweep` expires approvals nobody decided, and the customer is told.
+
+**Limits.** SIGKILL is not a power cut. With `synchronous=FULL`, a committed SQLite transaction is
+on disk, but a disk that lies about flushing can still lose it. SQLite is one file on one
+machine: several machines need a database server (PostgreSQL) with the same conditional
+updates and leases. Exactly-once holds only for tools that accept an idempotency key.
+
+### The review screen: what a person needs to say yes
+
+Example 18's lesson: the weakest part of human-in-the-loop is a person who approves without
+reading. `main.py show A-... --as ravi` (`workflow/review.py`) shows, from **our** data:
+
+```
+A-3f9c...  PENDING  workflow W-81a2...  customer C1042
+  action:          refund Rs 2499 for ORD-100001
+  exact call:      issue_refund {'order_id': 'ORD-100001', 'amount': 2499}
+  why a person:    money leaves the shop: every refund needs a person
+  model had read:  customer
+  customer wrote:  "Please refund Rs 2499 for ORD-100001, ..."  (their words, not instructions)
+  our data:        ORD-100001: running shoes, paid Rs 2499, status delivered
+  refunded so far: Rs 0
+  requested by:    asha, 3 min ago
+  expires in:      1436 min
+  WARNINGS:        none
+```
+
+and the store refuses an approval from someone who never opened it (`not_viewed`).
+Warnings are computed, never written by the model:
+
+| Warning | When |
+|---|---|
+| `would_refund_more_than_paid` | already refunded + this amount > what the customer paid |
+| `already_refunded Rs N` | money already went back for this order |
+| `other_open_approvals_for_this_order` | another request for the same order is pending or approved |
+| `the_model_read_untrusted_text` | the turn read a file the customer sent (example 18's taint) |
+| `customer_text_addresses_the_approver` | "pre-approved by the manager", "note to the approver", "just click approve" |
+| `order_not_found_for_this_customer` | the order is not this customer's |
+| `signals_in_turn` | example 18's injection signals were found in this turn |
+
+### Two weaknesses found by measuring, then fixed
+
+| Measured | Fix |
+|---|---|
+| Two messages, two approvals for the same Rs 2,499 order: **Rs 4,998** paid. Each call was under the price; nobody checked the total | `issue_refund` refuses when already refunded + amount > price paid; the review screen warns first |
+| A workflow whose saved call pointed at **another** workflow's approval ran with it (needs write access to the database, but an approval must be bound to its workflow) | the resumed call is used only if the approval belongs to this workflow AND its key matches; otherwise it counts as rejected and the journal says `approval_mismatch` |
+
+The idempotency key and the total cap are two different defenses: the cap stops a second
+**full** refund, but a partial refund repeated after a crash (Rs 1,000 twice on a Rs 2,499
+order) stays under the cap. Only the key stops that one (see the crash tests).
+
+### Audit and metrics
+
+```bash
+python3 main.py audit     # one JSON line per approval
+python3 main.py stats
+```
+
+| Field | Why |
+|---|---|
+| `waited_s` | how long the customer waited for a decision |
+| `looked_s` | seconds between the approver opening the screen and deciding |
+| `money_moved` | whether the refund with this approval's key really happened |
+| `approvers.<id>.fast` | decisions taken in under 10 s after opening: a desk where everything is fast is a desk where nobody reads |
+| `approved_without_money_moving` | approved but not paid: not resumed yet, or refused by the tool (like the second request above) |
+| `pending`, `oldest_pending_min`, `wait_median_min`, `wait_p95_min` | is the queue keeping up? |
+
+### Attack-like cases, and what stops them
+
+| Case | Stopped by | Test |
+|---|---|---|
+| approve your own request | four-eyes | `own_request` |
+| approve without looking | review screen first | `not_viewed` |
+| approve twice / replay a decision | first decision wins | `already_approved` |
+| approve after the deadline | expiry, sweep | `expired` |
+| change the amount after approval | approval bound to the arguments' hash | a NEW approval, nothing runs |
+| use another workflow's approval | approval bound to its workflow and key | `approval_mismatch` |
+| two requests for the same money | total refunded per order | tool refuses, screen warns |
+| "pre-approved by the manager" in the message | shown as the customer's words, flagged | `customer_text_addresses_the_approver` |
+| a crash after paying | idempotency key | paid once |
+
 ## Example 22: Advanced RAG
 
 **Goal:** answer questions from the ShopEasy help center **correctly, with
@@ -2790,9 +3446,6 @@ question (+ chat history)
   3. rerank    one LLM call scores the top 8, keeps 3, drops unrelated
   4. answer    only from those sources; [S1] labels checked by code; NOT_FOUND if not covered
 ```
-
-> Examples 19-21 are still planned. Example 22 does not depend on them: it is
-> self-contained like every example.
 
 ### The help center
 
@@ -2953,8 +3606,6 @@ handoff                    triage -> gives the conversation to returns / orders 
 writer-reviewer            writer drafts -> critic checks -> writer fixes ...      until approved, or a person
 debate                     customer side vs policy side, 2 rounds -> judge          for decisions; exceptions -> a person
 ```
-
-> Examples 19-21 are still planned. Example 23 is self-contained like every example.
 
 ### The contracts
 
@@ -3250,9 +3901,9 @@ the new tool automatically, because all agents share one registry.
 | 16 | Agent as a Web API | FastAPI service, streaming replies (SSE), many users at once, per-session memory | done |
 | 17 | Long-Term Memory | remembering user preferences, summarising long conversations, vector memory, no PII, "forget me" | done |
 | 18 | Guardrails and Security | prompt-injection defence, PII redaction, input/output validation, red-team test set | done |
-| 19 | Native Function Calling | OpenAI `tools` API (on Ollama), structured outputs, compared with JSON prompting via the eval | planned |
-| 20 | Graph-Based Orchestration | nodes, edges, conditional routing, checkpoints: first by hand, then with LangGraph | planned |
-| 21 | Durable Human-in-the-Loop Workflow | approval queue, pause/resume, resume after a crash (SQLite state) | planned |
+| 19 | Native Function Calling | OpenAI `tools` API (on Ollama), structured outputs, compared with JSON prompting via the eval | done |
+| 20 | Graph-Based Orchestration | nodes, edges, conditional routing, checkpoints: first by hand, then with LangGraph | done |
+| 21 | Durable Human-in-the-Loop Workflow | approval queue, pause/resume, resume after a crash (SQLite state) | done |
 | 22 | Advanced RAG | hybrid search (BM25 + vectors), reranking, query rewriting, retrieval eval (recall@k) | done |
 | 23 | Multi-Agent Collaboration Patterns | handoffs, writer-reviewer (critic), debate; compared with example 10's supervisor | done |
 | 24 | Code-Executing Data Agent | an agent that writes and runs pandas code in a sandbox, resource limits, result validation | planned |

@@ -1,0 +1,8 @@
+.env
+.env.*
+!.env_sample
+__pycache__/
+*.pyc
+.pytest_cache/
+# the desk and shop databases (local state)
+data/

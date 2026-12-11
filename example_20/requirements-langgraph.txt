@@ -1,0 +1,5 @@
+-r requirements.txt
+# Part 2: the same graph on LangGraph. Versions pinned: tests/test_langgraph_behaviour.py
+# measured THIS version; re-run it after an upgrade.
+langgraph==1.2.25
+langgraph-checkpoint-sqlite==3.1.3
